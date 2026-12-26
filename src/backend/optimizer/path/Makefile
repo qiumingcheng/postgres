@@ -18,6 +18,7 @@ OBJS = \
 	costgraph.o \
 	costsize.o \
 	equivclass.o \
+	graphidp.o \
 	graphpath.o \
 	indxpath.o \
 	joinpath.o \

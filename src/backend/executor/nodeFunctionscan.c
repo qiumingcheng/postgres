@@ -45,6 +45,16 @@ typedef struct FunctionScanPerFuncState
 
 static TupleTableSlot *FunctionNext(FunctionScanState *node);
 
+/* Expose invocation statistics for a single table function without
+ * exposing the executor's private tuplestore or scan slots. */
+FmgrInfo *
+ExecSingleFunctionInfo(FunctionScanState *node)
+{
+	if (node->nfuncs != 1 || !node->funcstates || !node->funcstates[0].setexpr)
+		return NULL;
+	return &node->funcstates[0].setexpr->func;
+}
+
 
 /* ----------------------------------------------------------------
  *						Scan Support

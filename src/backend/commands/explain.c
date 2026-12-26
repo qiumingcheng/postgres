@@ -23,6 +23,8 @@
 #include "commands/explain_format.h"
 #include "commands/explain_state.h"
 #include "commands/prepare.h"
+#include "executor/graph_traverse.h"
+#include "executor/nodeFunctionscan.h"
 #include "foreign/fdwapi.h"
 #include "jit/jit.h"
 #include "libpq/pqformat.h"
@@ -2080,6 +2082,7 @@ ExplainNode(PlanState *planstate, List *ancestors,
 			}
 			break;
 		case T_FunctionScan:
+			GgcExplainGraphPaths(ExecSingleFunctionInfo((FunctionScanState *) planstate), es);
 			if (es->verbose)
 			{
 				List	   *fexprs = NIL;

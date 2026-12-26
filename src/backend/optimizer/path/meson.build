@@ -6,6 +6,7 @@ backend_sources += files(
   'costgraph.c',
   'costsize.c',
   'equivclass.c',
+  'graphidp.c',
   'graphpath.c',
   'indxpath.c',
   'joinpath.c',

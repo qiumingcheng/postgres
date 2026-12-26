@@ -34,6 +34,13 @@ OBJS = \
 	functions.o \
 	graph_batch.o \
 	graph_btree_provider.o \
+	graph_meet.o \
+	graph_bidirectional.o \
+	graph_path_cost.o \
+	graph_paths.o \
+	graph_traverse.o \
+	graph_traverse_store.o \
+	graph_weighted.o \
 	graph_provider.o \
 	graph_pgq.o \
 	graph_pgq_plan.o \

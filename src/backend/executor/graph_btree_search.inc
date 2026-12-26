@@ -53,6 +53,19 @@ pgq_ordered_hop(GgcFixedHop *original, bool reverse)
 	return hop;
 }
 
+static void
+pgq_finish_order(GgcFixedProgram *program)
+{
+	program->stage_order = NIL;
+	foreach_node(GgcFixedHop, hop, program->hops)
+	{
+		program->stage_order = lappend_int(program->stage_order, hop->stage_id);
+		program->semantic_fingerprint ^= ((uint64) hop->input_variable << 32) |
+			((uint32) hop->edge_variable << 2) | hop->direction;
+		program->semantic_fingerprint *= UINT64CONST(1099511628211);
+	}
+}
+
 static GgcFixedProgram *
 pgq_ordered_program(GgcFixedProgram *original, GgcFixedHop **hops,
 					int count, int start, bool left_first)
@@ -79,15 +92,12 @@ pgq_ordered_program(GgcFixedProgram *original, GgcFixedHop **hops,
 			for (int i = start; i < count; i++)
 				program->hops = lappend(program->hops, pgq_ordered_hop(hops[i], false));
 	}
-	foreach_node(GgcFixedHop, hop, program->hops)
-	{
-		program->stage_order = lappend_int(program->stage_order, hop->stage_id);
-		program->semantic_fingerprint ^= ((uint64) hop->input_variable << 32) |
-			((uint32) hop->edge_variable << 2) | hop->direction;
-		program->semantic_fingerprint *= UINT64CONST(1099511628211);
-	}
+	pgq_finish_order(program);
 	return program;
 }
+
+#include "graph_idp_search.inc"
+#include "graph_meet_path.inc"
 
 static void
 pgq_search_orders(PlannerInfo *root, RelOptInfo *joinrel,
@@ -106,6 +116,12 @@ pgq_search_orders(PlannerInfo *root, RelOptInfo *joinrel,
 	int budget = Min(graph_btree_max_candidates, 1 + 8192 / Max(count, 1));
 	bool limited = false;
 	bool reverse_possible = true;
+	bool chain = true;
+	GgcIdpResult search = {0};
+	RouteRegionConfig *region = route_region(root);
+	bool use_idp;
+	PgqMeetArm arms[2] = {0};
+	bool meet = false;
 	List *candidates;
 	instr_time started;
 #ifdef USE_ASSERT_CHECKING
@@ -118,7 +134,7 @@ pgq_search_orders(PlannerInfo *root, RelOptInfo *joinrel,
 	foreach_node(GgcFixedHop, hop, original->hops)
 	{
 		if (position && hop->input_variable != vertex_ids[position])
-			return; /* This search does not generalize arbitrary logical graphs. */
+			chain = false;
 		hops[position] = hop;
 		if (position == 0)
 			vertex_ids[0] = hop->input_variable;
@@ -126,41 +142,78 @@ pgq_search_orders(PlannerInfo *root, RelOptInfo *joinrel,
 	}
 	if (count == 0)
 		return;
-	if (budget > 1 && route_uses_btree() && !enable_graph_age_adjacency)
-		reverse_possible = pgq_reverse_start_possible(root, original);
-	starts[orders] = 0; left_first[orders++] = false;
-	starts[orders] = count; left_first[orders++] = true;
-	/* Only three internal starts, selected using existing base-relation rows.
-	 * For each, compare both branch orders with the same complete path cost. */
-	for (int i = 1; i < count; i++)
+	INSTR_TIME_SET_CURRENT(started);
+	if (region->prepared_idp)
 	{
-		GgcVariable *v = pgq_program_variable(original, vertex_ids[i]);
-		RelOptInfo *rel;
-		double rows;
-
-		if (!v || v->fallback_rti <= 0 || v->fallback_rti >= root->simple_rel_array_size)
-			continue;
-		rel = root->simple_rel_array[v->fallback_rti];
-		if (!rel || !rel->cheapest_total_path || !bms_is_empty(rel->lateral_relids))
-			continue;
-		rows = rel->rows;
-		for (int slot = 0; slot < 3; slot++)
-			if (rows < middle_rows[slot])
-			{
-				for (int move = 2; move > slot; move--)
-				{
-					middle[move] = middle[move - 1];
-					middle_rows[move] = middle_rows[move - 1];
-				}
-				middle[slot] = i;
-				middle_rows[slot] = rows;
-				break;
-			}
+		search = region->shortlist;
+		meet = region->consider_meet;
+		use_idp = search.nplans != 0;
 	}
-	for (int i = 0; i < 3 && middle[i] >= 0; i++)
+	else
 	{
-		starts[orders] = middle[i]; left_first[orders++] = true;
-		starts[orders] = middle[i]; left_first[orders++] = false;
+		use_idp = pgq_idp_prepare(root, original, hops, count, chain, budget, &search, &meet);
+		if (region->direct_idp)
+		{
+			/* Reuse only the topology and estimates. Physical paths belong
+			 * to the final joinrel and must not cross a fallback boundary. */
+			Assert(CurrentMemoryContext == root->planner_cxt);
+			region->shortlist = search;
+			region->consider_meet = meet;
+			region->prepared_idp = true;
+		}
+	}
+	if (!use_idp && region->direct_idp)
+		return;
+	if (use_idp)
+	{
+		orders = search.nplans;
+		limited = search.limited || search.shortlist_limited;
+	}
+	else if (!chain)
+	{
+		/* A written branch can already be a valid connected prefix.
+		 * Admission checks every input. Never reverse it as a chain. */
+		starts[orders] = 0;
+		left_first[orders++] = false;
+	}
+	else
+	{
+		if (budget > 1 && route_uses_btree() && !enable_graph_age_adjacency)
+			reverse_possible = pgq_reverse_start_possible(root, original);
+		starts[orders] = 0; left_first[orders++] = false;
+		starts[orders] = count; left_first[orders++] = true;
+		/* Only three internal starts, selected using existing base-relation rows.
+		 * For each, compare both branch orders with the same complete path cost. */
+		for (int i = 1; i < count; i++)
+		{
+			GgcVariable *v = pgq_program_variable(original, vertex_ids[i]);
+			RelOptInfo *rel;
+			double rows;
+
+			if (!v || v->fallback_rti <= 0 || v->fallback_rti >= root->simple_rel_array_size)
+				continue;
+			rel = root->simple_rel_array[v->fallback_rti];
+			if (!rel || !rel->cheapest_total_path || !bms_is_empty(rel->lateral_relids))
+				continue;
+			rows = rel->rows;
+			for (int slot = 0; slot < 3; slot++)
+				if (rows < middle_rows[slot])
+				{
+					for (int move = 2; move > slot; move--)
+					{
+						middle[move] = middle[move - 1];
+						middle_rows[move] = middle_rows[move - 1];
+					}
+					middle[slot] = i;
+					middle_rows[slot] = rows;
+					break;
+				}
+		}
+		for (int i = 0; i < 3 && middle[i] >= 0; i++)
+		{
+			starts[orders] = middle[i]; left_first[orders++] = true;
+			starts[orders] = middle[i]; left_first[orders++] = false;
+		}
 	}
 	budget = Min(budget, orders);
 	if (route_active == ROUTE_BTREE)
@@ -168,10 +221,15 @@ pgq_search_orders(PlannerInfo *root, RelOptInfo *joinrel,
 		joinrel->pathlist = NIL;
 		joinrel->partial_pathlist = NIL;
 	}
-	INSTR_TIME_SET_CURRENT(started);
+	/* The original candidate budget covers physical enumeration only.
+	 * IDP also charges its search time against that same budget. */
+	if (!use_idp)
+		INSTR_TIME_SET_CURRENT(started);
 	for (int i = 0; i < budget; i++)
 	{
 		GgcFixedProgram *program;
+		PgqMeetArm *arm = NULL;
+		int anchor;
 		instr_time elapsed;
 #ifdef USE_ASSERT_CHECKING
 		List *saved_paths = list_copy(joinrel->pathlist);
@@ -181,24 +239,44 @@ pgq_search_orders(PlannerInfo *root, RelOptInfo *joinrel,
 		CHECK_FOR_INTERRUPTS();
 		INSTR_TIME_SET_CURRENT(elapsed);
 		INSTR_TIME_SUBTRACT(elapsed, started);
-		if (i > 0 && INSTR_TIME_GET_MILLISEC(elapsed) >= 20.0)
+		if (i >= (meet ? 2 : 1) && INSTR_TIME_GET_MILLISEC(elapsed) >= 20.0)
 		{
 			limited = true;
 			break;
 		}
 		tried++;
+		if (use_idp)
+		{
+			const GgcIdpPlan *plan = &search.plans[i];
+			bool written = true;
+			bool reverse = true;
+
+			for (int j = 0; j < count; j++)
+			{
+				written &= plan->order[j] == j && !plan->reverse[j];
+				reverse &= plan->order[j] == count - j - 1 && plan->reverse[j];
+			}
+			anchor = pgq_idp_anchor(original, plan->anchor);
+			program = written ? original : pgq_idp_program(original, hops, count, plan);
+			if (meet && (written || reverse))
+				arm = &arms[reverse];
+		}
+		else
+		{
+			anchor = starts[i];
 #ifndef USE_ASSERT_CHECKING
-		if (starts[i] > 0 && !reverse_possible)
-			continue;
+			if (anchor > 0 && !reverse_possible)
+				continue;
 #endif
-		program = pgq_ordered_program(original, hops, count, starts[i], left_first[i]);
+			program = pgq_ordered_program(original, hops, count, anchor, left_first[i]);
+		}
 		if (route_configure(program, &cbo_config))
 			test_pgq_add_path(root, joinrel, outerrel, innerrel, jointype, extra,
-				program, starts[i], false);
+				program, anchor, false, use_idp, arm);
 		/* Assertion builds run the original full pipeline for rejected
 		 * shapes and verify that it cannot retain a graph path either. */
 #ifdef USE_ASSERT_CHECKING
-		if (starts[i] > 0 && !reverse_possible)
+		if (anchor > 0 && !reverse_possible)
 		{
 			ListCell *old_path;
 			ListCell *new_path;
@@ -213,6 +291,13 @@ pgq_search_orders(PlannerInfo *root, RelOptInfo *joinrel,
 		list_free(saved_paths);
 #endif
 	}
+	if (use_idp && meet &&
+		pgq_offer_meet(root, joinrel, arms, count, &search))
+	{
+		tried++;
+		budget++;
+		orders++;
+	}
 	candidates = list_copy(joinrel->pathlist);
 	if (route_auto_active && route_region(root)->distinct_path)
 		candidates = lappend(candidates, route_region(root)->distinct_path);
@@ -222,9 +307,14 @@ pgq_search_orders(PlannerInfo *root, RelOptInfo *joinrel,
 		{
 			List *metadata = lthird_node(List, castNode(CustomPath, candidate)->custom_private);
 
-			lfirst(list_nth_cell(metadata, 20)) = makeInteger(tried);
-			lfirst(list_nth_cell(metadata, 21)) = makeInteger(budget);
-			lfirst(list_nth_cell(metadata, 22)) = makeInteger(limited || budget < orders);
+			lfirst(list_nth_cell(metadata, PGQ_JOIN_TRIED)) = makeInteger(tried);
+			lfirst(list_nth_cell(metadata, PGQ_JOIN_BUDGET)) = makeInteger(budget);
+			lfirst(list_nth_cell(metadata, PGQ_JOIN_LIMITED)) = makeInteger(limited || budget < orders);
+			if (use_idp && list_length(metadata) == PGQ_JOIN_SEARCH_FIELDS)
+			{
+				lthird(castNode(CustomPath, candidate)->custom_private) =
+					pgq_idp_metadata(metadata, &search, region->direct_idp);
+			}
 		}
 	Assert(equal(original, logical_copy));
 }

@@ -16,6 +16,9 @@ enum { ROUTE_AUTO, ROUTE_RELATIONAL, ROUTE_BTREE, ROUTE_ADJ };
  * already expose eleven baserels to ordinary join search. */
 #define PGQ_AUTO_CHAIN_MIN_HOPS 3
 #define PGQ_AUTO_LONG_CHAIN_HOPS 5
+/* Four hops already expose nine base relations. A pair of selective
+ * endpoints permits two short indexed probes on either side. */
+#define PGQ_AUTO_MEET_MIN_HOPS 4
 static int route_active;
 static Oid route_index;
 static Oid route_adj_am;
@@ -31,6 +34,11 @@ typedef struct RouteRegionConfig
 	TestCboConfig config;
 	bool eligible;
 	bool considered;
+	bool direct_idp;		/* selective graph-only AUTO region */
+	bool prepared_idp;		/* avoid repeating the search on AUTO fallback */
+	bool consider_meet;
+	Cost input_scan_cost;		/* scale for direct AUTO admission only */
+	GgcIdpResult shortlist;
 	/* A globally unique alternative has a property add_path cannot compare
 	 * at the bag-valued join boundary. Keep at most one until DISTINCT. */
 	CustomPath *distinct_path;
@@ -645,12 +653,16 @@ route_planner(Query *parse, const char *source, int options,
 			route_adj_am = get_am_oid("graph_adj", true);
 			test_config.enabled = false;
 			cbo_config.enabled = false;
-			/* A single graph chain may admit a direct endpoint-set plan.  The
-			 * proof needs the pulled-up query and the real baserels, so defer
+			/* A graph-only query may admit endpoint sets or a bounded IDP
+			 * search. Both require the real baserels, so defer
 			 * it until join search.  Do not displace other join plugins. */
 			if (route_auto_active && search.count == 1 && !search.unsupported &&
 				list_length(search.program->hops) >= PGQ_AUTO_CHAIN_MIN_HOPS &&
-				parse->distinctClause && !enable_graph_age_adjacency &&
+				(parse->distinctClause ||
+				 (enable_graph_idp && graph_btree_max_candidates > 1 &&
+				  list_length(search.program->hops) >= PGQ_AUTO_MEET_MIN_HOPS &&
+				  list_length(search.program->hops) <= GGC_IDP_MAX_EDGES)) &&
+				!enable_graph_age_adjacency &&
 				!saved_join_search && !saved_bindings && !joinrel_setup_hook &&
 				!previous_set_join_pathlist_hook &&
 				set_join_pathlist_hook == test_fixed_set_join_pathlist)

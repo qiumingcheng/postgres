@@ -14,6 +14,28 @@
 
 #define GGC_PGQ_PLAN_VERSION 1
 
+/* Join metadata is append-only. Legacy scans can end after the anchor
+ * column or after the fixed-order search fields. */
+enum
+{
+	PGQ_JOIN_BASE_FIELDS = 17,
+	PGQ_JOIN_INPUTS = PGQ_JOIN_BASE_FIELDS,
+	PGQ_JOIN_MATCHES,
+	PGQ_JOIN_ANCHOR,
+	PGQ_JOIN_TRIED,
+	PGQ_JOIN_BUDGET,
+	PGQ_JOIN_LIMITED,
+	PGQ_JOIN_SEARCH_FIELDS,
+	PGQ_JOIN_TRANSITIONS = PGQ_JOIN_SEARCH_FIELDS,
+	PGQ_JOIN_STATES,
+	PGQ_JOIN_ROUNDS,
+	PGQ_JOIN_DIRECT,
+	PGQ_JOIN_IDP_FIELDS,
+	PGQ_JOIN_MEET = PGQ_JOIN_IDP_FIELDS,
+	PGQ_JOIN_RIGHT_KEY,
+	PGQ_JOIN_MEET_FIELDS
+};
+
 typedef enum GgcPgqOutputKind
 {
 	GGC_PGQ_OUTPUT_VERTEX = 1,
@@ -78,6 +100,12 @@ typedef struct GgcPgqJoinMetadata
 	int			candidates;
 	int			candidate_budget;
 	bool		enumeration_limited;
+	int			idp_transitions;
+	int			idp_states;
+	int			idp_rounds;
+	bool		direct_idp;
+	int			meet_position;	/* zero for an ordinary single-anchor path */
+	AttrNumber	meet_attnum;	/* right anchor child key */
 } GgcPgqJoinMetadata;
 
 typedef struct GgcPgqPlan

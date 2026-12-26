@@ -59,6 +59,8 @@ typedef struct PgqFixedScanState
 	CustomScan *plan;
 	GgcPgqPlan *decoded;		/* validated once, owned by query context */
 	GgcFixedState *fixed;
+	GgcFixedState *right;
+	GgcMeetState *meet;
 	uint32		stage_count;
 	int			pause_ms;
 	bool		join_mode;
@@ -594,6 +596,25 @@ pgq_begin_fixed(CustomScanState *node, EState *estate, int eflags)
 			if (stages[i].direction != GGC_OUT || decoded->has_reverse)
 				ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 								errmsg("AGE adjacency currently requires all-OUT PGQ stages")));
+	if (decoded->join.meet_position)
+	{
+		uint32		split = decoded->join.meet_position;
+		uint32		nright = state->stage_count - split;
+		GgcFixedStagePlan *reverse = palloc(sizeof(*reverse) * nright);
+
+		/* The child plans enforce both anchors' quals. The wire decoder
+		 * rejects local filters, payloads, or non-linear meet descriptors. */
+		node->ss.ps.righttree = ExecInitNode(lsecond(state->plan->custom_plans),
+											 estate, eflags);
+		for (uint32 i = 0; i < nright; i++)
+			reverse[i] = stages[state->stage_count - 1 - i];
+		state->fixed = GgcFixedBegin(node->ss.ps.lefttree, estate, stages, split, &options);
+		options.anchor_attnum = decoded->join.meet_attnum;
+		state->right = GgcFixedBegin(node->ss.ps.righttree, estate, reverse, nright, &options);
+		state->meet = GgcMeetBegin(state->fixed, state->right, split, nright,
+								   mul_size((Size) work_mem, 1024));
+		return;
+	}
 	state->fixed = GgcFixedBegin(node->ss.ps.lefttree, estate, stages,
 		state->stage_count, &options);
 	if (decoded->has_reverse)
@@ -754,6 +775,8 @@ next_binding:
 		INSTR_TIME_SET_CURRENT_FAST(started);
 	if (state->endpoint_set)
 		found = GgcFixedNextEndpoint(state->fixed, &endpoint_anchor, &endpoint);
+	else if (state->meet)
+		found = GgcMeetNext(state->meet, &result);
 	else
 		found = GgcFixedNext(state->fixed, &result);
 	if (state->timing)
@@ -847,6 +870,14 @@ pgq_end_fixed(CustomScanState *node)
 {
 	PgqFixedScanState *state = (PgqFixedScanState *) node;
 
+	if (state->meet)
+	{
+		GgcMeetEnd(state->meet);
+		GgcFixedEnd(state->right);
+		ExecEndNode(node->ss.ps.righttree);
+		state->meet = NULL;
+		state->right = NULL;
+	}
 	GgcFixedEnd(state->fixed);
 	state->fixed = NULL;
 	for (int i = 0; i < state->property_count; i++)
@@ -869,7 +900,10 @@ pgq_rescan_fixed(CustomScanState *node)
 
 	for (int i = 0; i < state->property_count; i++)
 		pgq_reset_property_cache(state, &state->properties[i]);
-	GgcFixedRescan(state->fixed);
+	if (state->meet)
+		GgcMeetRescan(state->meet);
+	else
+		GgcFixedRescan(state->fixed);
 	state->payload_array.array_prefix_valid = false;
 	state->array_layout_valid = false;
 }
@@ -884,7 +918,8 @@ pgq_explain_fixed(CustomScanState *node, List *ancestors, ExplainState *es)
 	const char *cost;
 
 	ExplainPropertyInteger("Graph Stages", NULL, state->stage_count, es);
-	ExplainPropertyText("Graph Stage Model", "generic fixed-N loop", es);
+	ExplainPropertyText("Graph Stage Model", state->meet ?
+						"two fixed expansions with hash meet" : "generic fixed-N loop", es);
 	ExplainPropertyText("Graph Batch Pipeline", "endpoint + candidate/heap-page", es);
 	if (meta->has_binding_positions)
 	{
@@ -898,16 +933,38 @@ pgq_explain_fixed(CustomScanState *node, List *ancestors, ExplainState *es)
 		{
 			appendStringInfo(&inputs, "%s%u", i ? ", " : "", meta->input_positions[i]);
 			appendStringInfo(&matches, "%s%d", i ? ", " : "", meta->match_positions[i]);
-			rejections += GgcFixedGetBoundKeyRejections(state->fixed, i);
+			if (!state->meet)
+				rejections += GgcFixedGetBoundKeyRejections(state->fixed, i);
+		}
+		if (meta->idp_rounds)
+		{
+			ExplainPropertyText("Graph Search", "IDP", es);
+			ExplainPropertyBool("Graph Direct AUTO Search", meta->direct_idp, es);
+			ExplainPropertyInteger("Graph IDP Transitions", NULL, meta->idp_transitions, es);
+			ExplainPropertyInteger("Graph IDP States", NULL, meta->idp_states, es);
+			ExplainPropertyInteger("Graph IDP Rounds", NULL, meta->idp_rounds, es);
 		}
 		ExplainPropertyInteger("Graph Anchor Position", NULL, meta->anchor_position, es);
 		ExplainPropertyInteger("Graph Plan Candidates", NULL, meta->candidates, es);
 		ExplainPropertyInteger("Graph Candidate Budget", NULL, meta->candidate_budget, es);
 		ExplainPropertyBool("Graph Enumeration Limited", meta->enumeration_limited, es);
-		ExplainPropertyText("Graph Input Positions", inputs.data, es);
-		ExplainPropertyText("Graph Bound-Key Positions", matches.data, es);
-		if (es->analyze)
-			ExplainPropertyUInteger("Graph Bound-Key Rejections", NULL, rejections, es);
+		if (state->meet)
+		{
+			ExplainPropertyInteger("Graph Meet Position", NULL, meta->meet_position, es);
+			ExplainPropertyInteger("Graph Right Anchor Position", NULL, state->stage_count, es);
+			if (es->analyze)
+			{
+				ExplainPropertyUInteger("Graph Meet Batches", NULL, GgcMeetBatches(state->meet), es);
+				ExplainPropertyUInteger("Graph Meet Rows", NULL, GgcMeetRows(state->meet), es);
+			}
+		}
+		else
+		{
+			ExplainPropertyText("Graph Input Positions", inputs.data, es);
+			ExplainPropertyText("Graph Bound-Key Positions", matches.data, es);
+			if (es->analyze)
+				ExplainPropertyUInteger("Graph Bound-Key Rejections", NULL, rejections, es);
+		}
 		pfree(inputs.data);
 		pfree(matches.data);
 	}
@@ -1062,6 +1119,31 @@ pgq_explain_fixed(CustomScanState *node, List *ancestors, ExplainState *es)
 		uint64		skips;
 
 		GgcFixedGetInstrumentation(state->fixed, &instrumentation);
+		if (state->meet)
+		{
+			GgcFixedInstrumentation right;
+			GgcFixedStageInstrumentation *stages;
+
+			GgcFixedGetInstrumentation(state->right, &right);
+			stages = palloc(sizeof(*stages) * state->stage_count);
+			memcpy(stages, instrumentation.stages, sizeof(*stages) * instrumentation.stage_count);
+			for (uint32 i = 0; i < right.stage_count; i++)
+				stages[state->stage_count - 1 - i] = right.stages[i];
+			instrumentation.stages = stages;
+			instrumentation.stage_count = state->stage_count;
+			instrumentation.startup_revalidations += right.startup_revalidations;
+			instrumentation.startup_fallbacks += right.startup_fallbacks;
+			instrumentation.rescan_revalidations += right.rescan_revalidations;
+			instrumentation.runtime_retries += right.runtime_retries;
+			instrumentation.anchor_batches += right.anchor_batches;
+			instrumentation.anchor_bindings += right.anchor_bindings;
+			instrumentation.expanded_edges += right.expanded_edges;
+			instrumentation.output_bindings = GgcMeetRows(state->meet);
+			instrumentation.peak_frontier_bindings = Max(instrumentation.peak_frontier_bindings,
+														right.peak_frontier_bindings);
+			ExplainPropertyUInteger("Graph Left Rescans", NULL, instrumentation.rescan_count, es);
+			instrumentation.rescan_count = right.rescan_count;
+		}
 		GgcFixedGetEndpointReuse(state->fixed, &deltas, &skips);
 		if (GgcFixedGetVertexMaskScans(state->fixed))
 			ExplainPropertyInteger("Graph Vertex Bitmap Scans", NULL,
@@ -1075,9 +1157,14 @@ pgq_explain_fixed(CustomScanState *node, List *ancestors, ExplainState *es)
 			ExplainPropertyInteger("Graph Fixed Point Skipped Hops", NULL, skips, es);
 		ExplainPropertyInteger("Graph Startup Revalidations", NULL,
 			instrumentation.startup_revalidations, es);
-		if (GgcFixedGetStartupMetadataReuses(state->fixed) > 0)
-			ExplainPropertyInteger("Graph Startup Metadata Reuses", NULL,
-				GgcFixedGetStartupMetadataReuses(state->fixed), es);
+		{
+			uint64		reuses = GgcFixedGetStartupMetadataReuses(state->fixed);
+
+			if (state->right)
+				reuses += GgcFixedGetStartupMetadataReuses(state->right);
+			if (reuses)
+				ExplainPropertyUInteger("Graph Startup Metadata Reuses", NULL, reuses, es);
+		}
 		ExplainPropertyInteger("Graph Startup Fallbacks", NULL,
 			instrumentation.startup_fallbacks, es);
 		ExplainPropertyInteger("Graph Rescans", NULL,

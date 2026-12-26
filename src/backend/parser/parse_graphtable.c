@@ -22,8 +22,8 @@
 #include "catalog/pg_propgraph_property.h"
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
+#include "parser/parse_clause.h"
 #include "parser/parse_collate.h"
-#include "parser/parse_expr.h"
 #include "parser/parse_graphtable.h"
 #include "parser/parse_node.h"
 #include "utils/fmgroids.h"
@@ -241,9 +241,33 @@ transformGraphElementPattern(ParseState *pstate, GraphElementPattern *gep)
 	GraphTableParseState *gpstate = pstate->p_graph_table_pstate;
 
 	if (gep->quantifier)
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("element pattern quantifier is not supported")));
+	{
+		int			lower = linitial_int(gep->quantifier);
+		int			upper = lsecond_int(gep->quantifier);
+
+		/* Keep ordinary element bindings scalar. Repeating a named edge
+		 * would require group variables, including in COLUMNS and WHERE. */
+		if (!IS_EDGE_PATTERN(gep->kind) || !gep->labelexpr)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("element pattern quantifier is not supported")));
+		if (gep->variable || gep->whereClause)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("a quantified edge must be anonymous and have no local predicate"),
+					 parser_errposition(pstate, gep->location)));
+		if (lower == 0)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("zero-length edge matches are not supported in GRAPH_TABLE"),
+					 errhint("Use graph_paths for paths starting at zero hops."),
+					 parser_errposition(pstate, gep->location)));
+		if (upper < lower)
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("graph quantifier upper bound is less than its lower bound"),
+					 parser_errposition(pstate, gep->location)));
+	}
 
 	Assert(!gpstate->cur_gep);
 
@@ -251,7 +275,9 @@ transformGraphElementPattern(ParseState *pstate, GraphElementPattern *gep)
 
 	gep->labelexpr = transformLabelExpr(gpstate, gep->labelexpr);
 
-	gep->whereClause = transformExpr(pstate, gep->whereClause, EXPR_KIND_WHERE);
+	/* Check each predicate before rewrite combines repeated bindings. */
+	gep->whereClause = transformWhereClause(pstate, gep->whereClause,
+											EXPR_KIND_WHERE, "WHERE");
 
 	/*
 	 * Assign collations here for the reason mentioned in the prologue of
@@ -337,16 +363,8 @@ transformPathPatternList(ParseState *pstate, List *path_pattern)
 	Assert(list_length(path_pattern) > 0);
 
 	/*
-	 * We do not support multiple path patterns in one GRAPH_TABLE clause
-	 * right now. But we may do so in future.
-	 */
-	if (list_length(path_pattern) != 1)
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("multiple path patterns in one GRAPH_TABLE clause not supported")));
-
-	/*
-	 * Collect all the variables in the path pattern into the
+	 * All comma-separated path patterns share one variable namespace.
+	 * Collect all the variables in the graph pattern into the
 	 * GraphTableParseState so that we can detect any non-local element
 	 * variable references. We need to do this before transforming the path
 	 * pattern so as to detect forward references to element variables in the
@@ -387,7 +405,8 @@ transformGraphPattern(ParseState *pstate, GraphPattern *graph_pattern)
 											 transformPathPatternList(pstate, graph_pattern->path_pattern_list));
 
 	graph_pattern->path_pattern_list = path_pattern_list;
-	graph_pattern->whereClause = transformExpr(pstate, graph_pattern->whereClause, EXPR_KIND_WHERE);
+	graph_pattern->whereClause = transformWhereClause(pstate, graph_pattern->whereClause,
+													  EXPR_KIND_WHERE, "WHERE");
 	assign_expr_collations(pstate, graph_pattern->whereClause);
 
 	return (Node *) graph_pattern;

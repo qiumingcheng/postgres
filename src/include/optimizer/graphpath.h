@@ -15,6 +15,8 @@
 
 /* Opt-in PGQ candidate generation; explicit routes have separate semantics. */
 extern PGDLLIMPORT bool enable_graph_btree;
+extern PGDLLIMPORT bool enable_graph_idp;
+extern PGDLLIMPORT int graph_idp_max_states;
 extern PGDLLIMPORT int graph_btree_max_candidates;
 
 /* Filter before IndexOptInfo/path generation, never after add_path pruning. */

@@ -914,6 +914,13 @@
   boot_val => 'false',
 },
 
+{ name => 'enable_graph_idp', type => 'bool', context => 'PGC_USERSET', group => 'QUERY_TUNING_METHOD',
+  short_desc => 'Enables bounded iterative dynamic programming for eligible graph B-tree paths.',
+  flags => 'GUC_EXPLAIN',
+  variable => 'enable_graph_idp',
+  boot_val => 'true',
+},
+
 { name => 'enable_group_by_reordering', type => 'bool', context => 'PGC_USERSET', group => 'QUERY_TUNING_METHOD',
   short_desc => 'Enables reordering of GROUP BY keys.',
   flags => 'GUC_EXPLAIN',
@@ -1228,6 +1235,15 @@
   boot_val => '8',
   min => '1',
   max => '8',
+},
+
+{ name => 'graph_idp_max_states', type => 'int', context => 'PGC_USERSET', group => 'QUERY_TUNING_OTHER',
+  short_desc => 'Limits the number of graph IDP state transitions per graph region.',
+  flags => 'GUC_EXPLAIN',
+  variable => 'graph_idp_max_states',
+  boot_val => '32768',
+  min => '64',
+  max => '262144',
 },
 
 { name => 'gss_accept_delegation', type => 'bool', context => 'PGC_SIGHUP', group => 'CONN_AUTH_AUTH',

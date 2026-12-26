@@ -52,12 +52,8 @@
 
 
 /*
- * Represents one path factor in a path.
- *
- * In a non-cyclic path, one path factor corresponds to one element pattern.
- *
- * In a cyclic path, one path factor corresponds to all the element patterns with
- * the same variable name.
+ * One factor per named binding across the whole MATCH, including cycles
+ * and shared vertices of different paths.  Anonymous occurrences are distinct.
  */
 struct path_factor
 {
@@ -97,10 +93,10 @@ struct path_element
 
 static Node *replace_property_refs(Oid propgraphid, Node *node, const List *mappings);
 static List *build_edge_vertex_link_quals(HeapTuple edgetup, int edgerti, int refrti, Oid refid, AttrNumber catalog_key_attnum, AttrNumber catalog_ref_attnum, AttrNumber catalog_eqop_attnum);
-static List *generate_queries_for_path_pattern(RangeTblEntry *rte, List *path_pattern);
+static List *generate_queries_for_graph_pattern(RangeTblEntry *rte);
 static Query *generate_query_for_graph_path(RangeTblEntry *rte, List *graph_path);
 static Node *generate_setop_from_pathqueries(List *pathqueries, List **rtable, List **targetlist);
-static List *generate_queries_for_path_pattern_recurse(RangeTblEntry *rte, List *pathqueries, List *cur_path, List *path_elem_lists, int elempos);
+static List *generate_queries_for_path_pattern_recurse(RangeTblEntry *rte, List *pathqueries, List *cur_path, List *path_elem_lists, int elempos, int *prefix_budget);
 static Query *generate_query_for_empty_path_pattern(RangeTblEntry *rte);
 static Query *generate_union_from_pathqueries(List **pathqueries);
 static List *get_path_elements_for_path_factor(Oid propgraphid, struct path_factor *pf);
@@ -118,15 +114,11 @@ rewriteGraphTable(Query *parsetree, int rt_index)
 {
 	RangeTblEntry *rte;
 	Query	   *graph_table_query;
-	List	   *path_pattern;
-	List	   *pathqueries = NIL;
+	List	   *pathqueries;
 
 	rte = rt_fetch(rt_index, parsetree->rtable);
 
-	Assert(list_length(rte->graph_pattern->path_pattern_list) == 1);
-
-	path_pattern = linitial(rte->graph_pattern->path_pattern_list);
-	pathqueries = generate_queries_for_path_pattern(rte, path_pattern);
+	pathqueries = generate_queries_for_graph_pattern(rte);
 	graph_table_query = generate_union_from_pathqueries(&pathqueries);
 
 	AcquireRewriteLocks(graph_table_query, true, false);
@@ -146,45 +138,13 @@ rewriteGraphTable(Query *parsetree, int rt_index)
 }
 
 /*
- * Generate queries representing the given path pattern applied to the given
- * property graph.
- *
- * A path pattern consists of one or more element patterns. Each of the element
- * patterns may be satisfied by multiple elements. A path satisfying the given
- * path pattern consists of one element from each element pattern.  There can be
- * as many paths as the number of combinations of the elements.  A path pattern
- * in itself is a K-partite graph where K = number of element patterns in the
- * path pattern. The possible paths are computed by performing a DFS in this
- * graph. The DFS is implemented as recursion. Each of these paths is converted
- * into a query connecting all the elements in that path. Set of these queries is
- * returned.
- *
- * Between every two vertex elements in the path there is an edge element that
- * connects them.  An edge connects two vertices identified by the source and
- * destination keys respectively. The connection between an edge and its
- * adjacent vertex is naturally computed as an equi-join between edge and vertex
- * table on their respective keys. Hence the query representing one path
- * consists of JOINs between edge and vertex tables.
- *
- * generate_queries_for_path_pattern() starts the recursion but actual work is
- * done by generate_queries_for_path_pattern_recurse().
- * generate_query_for_graph_path() constructs a query for a given path.
- *
- * A path pattern may end up producing no path if any of the element patterns
- * yields no elements or the edge patterns yield no edges connecting adjacent
- * vertex patterns.  In such a case a dummy query which returns no result is
- * returned (generate_query_for_empty_path_pattern()).
- *
- * 'path_pattern' is given path pattern to be applied on the property graph in
- * the GRAPH_TABLE clause represented by given 'rte'.
+ * Merge one path into the graph pattern's factor list.  Reset adjacency at
+ * each comma, but keep the same factors (and hence the same RT indexes)
+ * for named variables, regardless of where each path starts or ends.
  */
 static List *
-generate_queries_for_path_pattern(RangeTblEntry *rte, List *path_pattern)
+collect_path_factors(List *path_factors, List *path_pattern)
 {
-	List	   *pathqueries = NIL;
-	List	   *path_elem_lists = NIL;
-	int			factorpos = 0;
-	List	   *path_factors = NIL;
 	struct path_factor *prev_pf = NULL;
 
 	Assert(list_length(path_pattern) > 0);
@@ -255,7 +215,7 @@ generate_queries_for_path_pattern(RangeTblEntry *rte, List *path_pattern)
 		if (!pf)
 		{
 			pf = palloc0_object(struct path_factor);
-			pf->factorpos = factorpos++;
+			pf->factorpos = list_length(path_factors);
 			pf->kind = gep->kind;
 			pf->labelexpr = gep->labelexpr;
 			pf->variable = gep->variable;
@@ -342,16 +302,146 @@ generate_queries_for_path_pattern(RangeTblEntry *rte, List *path_pattern)
 		prev_pf = pf;
 	}
 
-	/*
-	 * Collect list of elements for each path factor. Do this after all the
-	 * edge links are setup correctly.
-	 */
-	foreach_ptr(struct path_factor, pf, path_factors)
-		path_elem_lists = lappend(path_elem_lists,
-								  get_path_elements_for_path_factor(rte->relid, pf));
+	return path_factors;
+}
 
-	pathqueries = generate_queries_for_path_pattern_recurse(rte, pathqueries,
-															NIL, path_elem_lists, 0);
+/*
+ * Bound both independent sources of fanout.  Even a single fixed length
+ * can produce many label combinations, most of them possibly incompatible.
+ * Only quantified patterns pay these limits.
+ */
+#define MAX_EDGE_REPETITIONS    8
+#define MAX_LENGTH_COMBINATIONS 32
+#define MAX_QUANTIFIED_QUERIES  128
+#define MAX_QUANTIFIED_PREFIXES 8192
+
+/* Return zero for the ordinary, unquantified case. */
+static int
+count_graph_lengths(List *patterns)
+{
+	int			count = 0;
+
+	foreach_node(List, path, patterns)
+	{
+		foreach_node(GraphElementPattern, gep, path)
+		{
+			int			lower;
+			int			upper;
+			int			width;
+
+			if (!gep->quantifier)
+				continue;
+			lower = linitial_int(gep->quantifier);
+			upper = lsecond_int(gep->quantifier);
+			Assert(IS_EDGE_PATTERN(gep->kind) && gep->labelexpr &&
+				   !gep->variable && !gep->whereClause);
+			Assert(lower >= 1 && lower <= upper);
+			if (upper > MAX_EDGE_REPETITIONS)
+				ereport(ERROR,
+						(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+						 errmsg("quantified edge exceeds the limit of %d hops",
+								MAX_EDGE_REPETITIONS),
+						 errhint("Use graph_paths for longer traversals.")));
+			width = upper - lower + 1;
+			if (count > MAX_LENGTH_COMBINATIONS / width)
+				ereport(ERROR,
+						(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+						 errmsg("too many length combinations in quantified graph pattern")));
+			count = Max(count, 1) * width;
+		}
+	}
+	return count;
+}
+
+/*
+ * Each quantifier consumes one digit of the combination number, in its
+ * own radix.  Do not touch the parsed pattern: stored views and other
+ * arms of the UNION still need the original ranges and expressions.
+ * Implicit vertices carry no label restriction.  Their identities come
+ * from the adjacent edge elements, not the labels of the two endpoints.
+ */
+static List *
+expand_graph_lengths(List *path, int *combination)
+{
+	List	   *expanded = NIL;
+
+	foreach_node(GraphElementPattern, gep, path)
+	{
+		int			lower;
+		int			width;
+		int			hops;
+
+		if (!gep->quantifier)
+		{
+			expanded = lappend(expanded, gep);
+			continue;
+		}
+		lower = linitial_int(gep->quantifier);
+		width = lsecond_int(gep->quantifier) - lower + 1;
+		hops = lower + *combination % width;
+		*combination /= width;
+
+		for (int i = 0; i < hops; i++)
+		{
+			GraphElementPattern *edge = makeNode(GraphElementPattern);
+
+			if (i > 0)
+			{
+				GraphElementPattern *vertex = makeNode(GraphElementPattern);
+
+				vertex->kind = VERTEX_PATTERN;
+				vertex->location = gep->location;
+				expanded = lappend(expanded, vertex);
+			}
+			edge->kind = gep->kind;
+			edge->labelexpr = gep->labelexpr;
+			edge->location = gep->location;
+			expanded = lappend(expanded, edge);
+		}
+	}
+	return expanded;
+}
+
+/*
+ * Enumerate one catalog element per factor, not per occurrence.  Thus a
+ * shared vertex must match the same element even if two vertex tables have
+ * overlapping key values.  generate_query_for_graph_path() checks every
+ * edge's endpoints and joins the corresponding relations by their keys.
+ * Disjoint paths form a cross product, subject to the graph WHERE clause.
+ * Keep all successful combinations with UNION ALL, or emit an empty query
+ * only if no length or label combination can satisfy the graph pattern.
+ */
+static List *
+generate_queries_for_graph_pattern(RangeTblEntry *rte)
+{
+	List	   *patterns = rte->graph_pattern->path_pattern_list;
+	List	   *pathqueries = NIL;
+	int			lengths = count_graph_lengths(patterns);
+	int			budget = MAX_QUANTIFIED_PREFIXES;
+
+	Assert(patterns != NIL);
+	for (int i = 0; i < Max(lengths, 1); i++)
+	{
+		int			combination = i;
+		List	   *path_elem_lists = NIL;
+		List	   *path_factors = NIL;
+
+		foreach_node(List, path, patterns)
+		{
+			List	   *fixed = lengths ? expand_graph_lengths(path, &combination) : path;
+
+			path_factors = collect_path_factors(path_factors, fixed);
+		}
+		Assert(combination == 0);
+		/* Resolve labels only after all shared bindings have been linked. */
+		foreach_ptr(struct path_factor, pf, path_factors)
+			path_elem_lists = lappend(path_elem_lists,
+									  get_path_elements_for_path_factor(rte->relid, pf));
+
+		pathqueries = generate_queries_for_path_pattern_recurse(rte, pathqueries,
+																NIL, path_elem_lists, 0,
+																lengths ? &budget : NULL);
+	}
 	if (!pathqueries)
 		pathqueries = list_make1(generate_query_for_empty_path_pattern(rte));
 
@@ -359,15 +449,58 @@ generate_queries_for_path_pattern(RangeTblEntry *rte, List *path_pattern)
 }
 
 /*
- * Recursive workhorse function of generate_queries_for_path_pattern().
+ * Discard impossible multi-path label combinations before enumerating the
+ * remaining factors or allocating any query RTEs.  Factors are ordered by
+ * first occurrence.  The vertex preceding an edge is therefore already
+ * bound, and the other vertex is either bound too or is the very next
+ * factor.  Only that edge can gain a new endpoint when adding a vertex.
+ *
+ * Compare catalog element OIDs, never table OIDs or data keys.  Keep both
+ * orientations possible until both endpoints of an undirected edge are
+ * known.  The complete query still builds and checks all join conditions.
+ */
+static bool
+path_prefix_matches(List *prefix)
+{
+	int			n = list_length(prefix);
+	struct path_element *edge = llast(prefix);
+	struct path_factor *pf;
+	struct path_element *src;
+	struct path_element *dest;
+
+	if (edge->path_factor->kind == VERTEX_PATTERN)
+	{
+		if (n == 1)
+			return true;
+		edge = list_nth(prefix, n - 2);
+		if (edge->path_factor->kind == VERTEX_PATTERN)
+			return true;
+	}
+
+	pf = edge->path_factor;
+	Assert(IS_EDGE_PATTERN(pf->kind));
+	src = pf->src_pf->factorpos < n ? list_nth(prefix, pf->src_pf->factorpos) : NULL;
+	dest = pf->dest_pf->factorpos < n ? list_nth(prefix, pf->dest_pf->factorpos) : NULL;
+	Assert(src || dest);
+
+	return ((!src || src->elemoid == edge->srcvertexid) &&
+			(!dest || dest->elemoid == edge->destvertexid)) ||
+		(pf->kind == EDGE_PATTERN_ANY &&
+		 (!src || src->elemoid == edge->destvertexid) &&
+		 (!dest || dest->elemoid == edge->srcvertexid));
+}
+
+/*
+ * Recursive workhorse function of generate_queries_for_graph_pattern().
  *
  * `elempos` is the position of the next element being added in the path being
  * built.
  */
 static List *
-generate_queries_for_path_pattern_recurse(RangeTblEntry *rte, List *pathqueries, List *cur_path, List *path_elem_lists, int elempos)
+generate_queries_for_path_pattern_recurse(RangeTblEntry *rte, List *pathqueries, List *cur_path, List *path_elem_lists, int elempos, int *prefix_budget)
 {
 	List	   *path_elems = list_nth_node(List, path_elem_lists, elempos);
+	bool		multipath = list_length(rte->graph_pattern->path_pattern_list) > 1;
 
 	/* Guard against stack overflow due to complex path patterns. */
 	check_stack_depth();
@@ -377,15 +510,34 @@ generate_queries_for_path_pattern_recurse(RangeTblEntry *rte, List *pathqueries,
 		/* Update current path being built with current element. */
 		cur_path = lappend(cur_path, pe);
 
+		if (multipath || prefix_budget)
+		{
+			CHECK_FOR_INTERRUPTS();
+			if (prefix_budget && --(*prefix_budget) < 0)
+				ereport(ERROR,
+						(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+						 errmsg("too many label combinations in quantified graph pattern")));
+			if (!path_prefix_matches(cur_path))
+			{
+				cur_path = list_delete_last(cur_path);
+				continue;
+			}
+		}
+
 		/*
 		 * If this is the last element in the path, generate query for the
 		 * completed path. Else recurse processing the next element.
 		 */
 		if (list_length(path_elem_lists) == list_length(cur_path))
 		{
-			Query	   *pathquery = generate_query_for_graph_path(rte, cur_path);
+			Query	   *pathquery;
 
 			Assert(elempos == list_length(path_elem_lists) - 1);
+			if (prefix_budget && list_length(pathqueries) >= MAX_QUANTIFIED_QUERIES)
+				ereport(ERROR,
+						(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+						 errmsg("too many query branches in quantified graph pattern")));
+			pathquery = generate_query_for_graph_path(rte, cur_path);
 			if (pathquery)
 				pathqueries = lappend(pathqueries, pathquery);
 		}
@@ -393,7 +545,7 @@ generate_queries_for_path_pattern_recurse(RangeTblEntry *rte, List *pathqueries,
 			pathqueries = generate_queries_for_path_pattern_recurse(rte, pathqueries,
 																	cur_path,
 																	path_elem_lists,
-																	elempos + 1);
+																	elempos + 1, prefix_budget);
 		/* Make way for the next element at the same position. */
 		cur_path = list_delete_last(cur_path);
 	}
@@ -420,7 +572,7 @@ generate_queries_for_path_pattern_recurse(RangeTblEntry *rte, List *pathqueries,
  * collation assignment has been taken care of already. No separate collation
  * assignment is required in this function.
  *
- * More details in the prologue of generate_queries_for_path_pattern().
+ * More details in the prologue of generate_queries_for_graph_pattern().
  */
 static Query *
 generate_query_for_graph_path(RangeTblEntry *rte, List *graph_path)
@@ -663,12 +815,46 @@ program_expression_variables(Node *expression, List *variables, bool *valid)
 	return required;
 }
 
+/*
+ * A fixed expansion can only start from one connected component.  Ignore
+ * direction here: another path may connect two previously separate pieces,
+ * and physical traversal order is chosen later by the planner.  A predicate
+ * comparing properties of two components does not join their bindings.
+ */
+static bool
+pgq_pattern_connected(List *hops, const Bitmapset *vertices)
+{
+	Bitmapset  *seen = bms_make_singleton(linitial_node(GgcFixedHop, hops)->input_variable);
+	bool		changed;
+	bool		connected;
+
+	do
+	{
+		changed = false;
+		foreach_node(GgcFixedHop, hop, hops)
+		{
+			bool		input = bms_is_member(hop->input_variable, seen);
+			bool		output = bms_is_member(hop->output_variable, seen);
+
+			if (input != output)
+			{
+				seen = bms_add_member(seen, input ? hop->output_variable : hop->input_variable);
+				changed = true;
+			}
+		}
+	} while (changed);
+	connected = bms_equal(seen, vertices);
+	bms_free(seen);
+	return connected;
+}
+
 static GgcFixedProgram *
 build_pgq_fixed_program(RangeTblEntry *rte, List *graph_path,
 						Query *path_query)
 {
 	GgcFixedProgram *program = makeNode(GgcFixedProgram);
 	GgcPathConstraint *constraint = makeNode(GgcPathConstraint);
+	bool		multipath = list_length(rte->graph_pattern->path_pattern_list) > 1;
 	bool		valid = true;
 	int			stage_id = 1;
 	uint64		fingerprint = UINT64CONST(1469598103934665603);
@@ -801,7 +987,7 @@ build_pgq_fixed_program(RangeTblEntry *rte, List *graph_path,
 
 	constraint->constraint_id = 1;
 	constraint->mode = GGC_WALK;
-	constraint->scope_kind = GGC_SCOPE_PATH;
+	constraint->scope_kind = multipath ? GGC_SCOPE_PATTERN : GGC_SCOPE_PATH;
 	constraint->first_vertex = -1;
 	constraint->last_vertex = -1;
 	foreach_node(GgcVariable, variable, program->variables)
@@ -857,6 +1043,10 @@ build_pgq_fixed_program(RangeTblEntry *rte, List *graph_path,
 		program->stage_order = lappend_int(program->stage_order, hop->stage_id);
 	}
 
+	if (program->hops == NIL ||
+		(multipath && !pgq_pattern_connected(program->hops, constraint->vertex_variables)))
+		return NULL;
+
 	foreach_node(TargetEntry, target, path_query->targetList)
 	{
 		GgcOutput  *output;
@@ -881,14 +1071,23 @@ build_pgq_fixed_program(RangeTblEntry *rte, List *graph_path,
 				variable->user_visible = true;
 	}
 
-	if (program->hops == NIL || program->outputs == NIL)
+	if (program->outputs == NIL)
 		return NULL;
 	constraint->first_vertex = linitial_node(GgcFixedHop, program->hops)->input_variable;
 	constraint->last_vertex = llast_node(GgcFixedHop, program->hops)->output_variable;
-	/* A repeated vertex closes a binding; it is not a fresh path endpoint. */
-	if (list_length(program->variables) != 2 * list_length(program->hops) + 1)
+	/*
+	 * A tree can have as many variables as a chain over the same relations.
+	 * Include each edge's actual endpoints in the fingerprint of a pattern,
+	 * even without a cycle.  Keep single-path statistics compatible.
+	 */
+	if (multipath || list_length(program->variables) != 2 * list_length(program->hops) + 1)
 		foreach_node(GgcFixedHop, hop, program->hops)
 		{
+			if (multipath)
+			{
+				fingerprint ^= (uint64) hop->edge_variable;
+				fingerprint *= UINT64CONST(1099511628211);
+			}
 			fingerprint ^= ((uint64) hop->input_variable << 32) | (uint32) hop->output_variable;
 			fingerprint *= UINT64CONST(1099511628211);
 		}
@@ -911,7 +1110,7 @@ build_pgq_fixed_program(RangeTblEntry *rte, List *graph_path,
 /*
  * Construct a query which would not return any rows.
  *
- * More details in the prologue of generate_queries_for_path_pattern().
+ * More details in the prologue of generate_queries_for_graph_pattern().
  */
 static Query *
 generate_query_for_empty_path_pattern(RangeTblEntry *rte)

@@ -89,7 +89,7 @@ SELECT customer_name FROM GRAPH_TABLE (myshop MATCH (c IS customers WHERE c.addr
 SELECT customer_name FROM GRAPH_TABLE (myshop MATCH (c IS customers WHERE c.address = 'US')-[IS customer_orders]->(o IS orders) COLUMNS (c.namex AS customer_name));  -- error
 SELECT customer_name FROM GRAPH_TABLE (myshop MATCH (c IS customers|employees WHERE c.address = 'US')-[IS customer_orders]->(o IS orders) COLUMNS (c.name AS customer_name));  -- error
 SELECT customer_name FROM GRAPH_TABLE (myshop MATCH (c IS customers WHERE c.address = 'US')-[IS customer_orders] COLUMNS (c.name AS customer_name));  -- error
-SELECT * FROM GRAPH_TABLE (myshop MATCH (c IS customers), (o IS orders) COLUMNS (c.name AS customer_name));  -- error
+SELECT * FROM GRAPH_TABLE (myshop MATCH (c IS customers), (o IS orders) COLUMNS (c.name AS customer_name));
 SELECT * FROM GRAPH_TABLE (myshop MATCH COLUMNS (1 AS col));  -- error, empty match clause
 SELECT customer_name FROM GRAPH_TABLE (myshop MATCH (c IS customers)->{1,2}(o IS orders) COLUMNS (c.name AS customer_name));  -- error
 SELECT * FROM GRAPH_TABLE (myshop MATCH ((c IS customers)->(o IS orders)) COLUMNS (c.name));
@@ -131,6 +131,34 @@ INSERT INTO wishlist_items (wishlist_items_id, wishlist_id, product_no) VALUES
     (2, 1, 3),
     (3, 2, 1),
     (4, 3, 1);
+
+-- Each component of a disconnected pattern participates in the result.
+SELECT count(*) FROM GRAPH_TABLE (myshop MATCH (IS customers), (IS orders) COLUMNS (1 AS one));
+-- Two paths share the customer binding and both local filters apply.
+SELECT * FROM GRAPH_TABLE (myshop MATCH
+    (c IS customers WHERE c.customer_id > 1)-[IS customer_orders]->(o IS orders),
+    (w IS wishlists)<-[IS customer_wishlists]-(c WHERE c.customer_id < 3)
+    WHERE o.order_id <> w.wishlist_id COLUMNS (c.name, o.order_id, w.wishlist_id));
+-- The same numeric key in orders and wishlists does not make them one vertex.
+SELECT * FROM GRAPH_TABLE (myshop MATCH
+    (c IS customers)-[IS cust_lists]->(l IS lists),
+    (l)-[IS list_items]->(p IS products)
+    WHERE c.customer_id < 3 COLUMNS (c.customer_id, l.list_type, p.product_no))
+    ORDER BY 1, 2, 3;
+-- Anonymous occurrences are independent. Repeating named bindings is not.
+SELECT count(*) FROM GRAPH_TABLE (myshop MATCH
+    (o IS orders)-[IS order_items]->(), (o)-[IS order_items]->()
+    COLUMNS (o.order_id));
+SELECT count(*) FROM GRAPH_TABLE (myshop MATCH
+    (o IS orders)-[i IS order_items]->(p), (o)-[i]->(p)
+    COLUMNS (o.order_id));
+-- Conflicting bindings must be rejected across path boundaries as well.
+SELECT * FROM GRAPH_TABLE (myshop MATCH (o IS orders), (o IS wishlists) COLUMNS (1 AS one));
+SELECT * FROM GRAPH_TABLE (myshop MATCH (o IS orders), ()-[o]->() COLUMNS (1 AS one));
+SELECT * FROM GRAPH_TABLE (myshop MATCH (o)-[i]->(p), (o)-[i]->(q) COLUMNS (1 AS one));
+-- Both individual and graph-level predicates must be boolean.
+SELECT * FROM GRAPH_TABLE (myshop MATCH (o IS orders WHERE o.order_id > 0), (o WHERE o.order_id) COLUMNS (1 AS one));
+SELECT * FROM GRAPH_TABLE (myshop MATCH (o IS orders), (o) WHERE o.order_id COLUMNS (1 AS one));
 
 -- single element path pattern
 SELECT * FROM GRAPH_TABLE (myshop MATCH (c IS customers) COLUMNS (c.name));

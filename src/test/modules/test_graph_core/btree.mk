@@ -5,3 +5,5 @@ REGRESS += graph_auto_stats graph_auto_chain
 REGRESS += graph_native_reuse graph_index_cost graph_binding_reuse
 graph_sql_parts += $(graph_test_srcdir)test_graph_btree.sql
 REGRESS += graph_stage_cost graph_batch_resources graph_limit_stream
+REGRESS += graph_idp graph_meet graph_traverse graph_quantifier graph_pattern_paths
+REGRESS += graph_sequences

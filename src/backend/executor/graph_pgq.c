@@ -19,6 +19,7 @@
 #include "executor/graph_pgq.h"
 #include "executor/graph_pgq_plan.h"
 #include "executor/graph_fixed.h"
+#include "executor/graph_meet.h"
 #include "executor/graph_access.h"
 #include "executor/graph_index_capabilities.h"
 #include "executor/graph_visible_adj.h"
@@ -30,6 +31,7 @@
 #include "optimizer/clauses.h"
 #include "optimizer/cost.h"
 #include "optimizer/graphpath.h"
+#include "optimizer/graphidp.h"
 #include "optimizer/plancat.h"
 #include "optimizer/geqo.h"
 #include "optimizer/optimizer.h"
@@ -933,6 +935,8 @@ pgq_program_contract(PlannerInfo *root, RelOptInfo *joinrel,
 		list_length(program->path_constraints) != 1 ||
 		linitial_node(GgcPathConstraint,
 			program->path_constraints)->mode != GGC_WALK ||
+		(!flexible && linitial_node(GgcPathConstraint,
+			program->path_constraints)->scope_kind != GGC_SCOPE_PATH) ||
 		program->required_outer != NULL)
 		return false;
 	foreach_node(GgcVariable, variable, program->variables)
@@ -1060,7 +1064,7 @@ pgq_program_contract(PlannerInfo *root, RelOptInfo *joinrel,
 			if (!flexible && vertex_rtis[position] == output->fallback_rti)
 				return false;
 		}
-		if (input_positions[stage] < 0)
+		if (input_positions[stage] < 0 || (!flexible && input_positions[stage] != stage))
 			return false;
 		stage_rtis[stage] = edge->fallback_rti;
 		vertex_rtis[stage + 1] = output->fallback_rti;
@@ -1419,6 +1423,28 @@ pgq_output_selectivity_quals(GgcVariable *vertex, GgcVariable *edge,
 	return remaining;
 }
 
+/* Use the same direction-specific selectivity in approximate ordering and
+ * in the final path.  A repeated output is an equality with a known binding.
+ * When the same constant was also propagated to the edge, the edge filter
+ * already prices that equality (including a possibly skewed endpoint). */
+static double
+pgq_vertex_selectivity(PlannerInfo *root, GgcVariable *vertex, GgcVariable *edge,
+					   GgcDirection direction, List *edge_quals, double ndistinct,
+					   double *closure)
+{
+	RelOptInfo *rel = root->simple_rel_array[vertex->fallback_rti];
+	List	   *quals = pgq_output_selectivity_quals(vertex, edge, direction,
+													edge_quals, rel->baserestrictinfo);
+	double		sel = clauselist_selectivity(root, quals, vertex->fallback_rti,
+											 JOIN_INNER, NULL);
+
+	*closure = 1.0;
+	if (list_length(quals) == list_length(rel->baserestrictinfo))
+		*closure = 1.0 / Max(1.0, ndistinct > 0 ? ndistinct : rel->tuples);
+	list_free(quals);
+	return sel;
+}
+
 /* Match the executor's edge -> vertex -> completed-prefix filter order.
  * RestrictInfo/PG selectivity remains authoritative; only the time at which
  * a clause can affect later graph work is graph-specific. */
@@ -1426,14 +1452,15 @@ static void
 pgq_stage_qual_estimates(PlannerInfo *root, GgcFixedProgram *program,
 						 const int *stage_rtis, const int *vertex_rtis,
 						 const int *input_positions, const GgcDirection *directions,
-						 List *local_rinfos, List *residual,
+						 List *local_rinfos, List *residual, bool idp,
 						 GgcGraphEstimateRequest *estimate)
 {
 	GgcGraphStageQualEstimate *stages;
 	Relids bound;
 	List *scheduled = NIL;
 
-	if (local_rinfos == NIL && residual == NIL)
+	if (local_rinfos == NIL && residual == NIL &&
+		(!idp || list_length(program->variables) == 2 * estimate->hops + 1))
 		return;
 	bound = bms_make_singleton(vertex_rtis[0]);
 	stages = palloc0(sizeof(*stages) * estimate->hops);
@@ -1445,7 +1472,7 @@ pgq_stage_qual_estimates(PlannerInfo *root, GgcFixedProgram *program,
 		GgcVariable *vertex = pgq_rti_variable(program, vertex_rtis[i + 1]);
 		List *edge_quals = pgq_input_restrictions_remaining(root, input, edge, directions[i]);
 		List *vertex_quals = root->simple_rel_array[vertex_rtis[i + 1]]->baserestrictinfo;
-		List *vertex_selectivity_quals;
+		double closure;
 		List *binding_quals = NIL;
 		bool vertex_bound = bms_is_member(vertex_rtis[i + 1], bound);
 
@@ -1460,14 +1487,15 @@ pgq_stage_qual_estimates(PlannerInfo *root, GgcFixedProgram *program,
 			}
 		stage->edge_selectivity = clauselist_selectivity(root, edge_quals,
 			stage_rtis[i], JOIN_INNER, NULL);
-		/* A previously bound variable already passed these restrictions,
-		 * including when it is the filtered anchor of a closing cycle.
-		 * Retain the actual recheck CPU, without a second independent s. */
-		vertex_selectivity_quals = vertex_bound ? NIL :
-			pgq_output_selectivity_quals(vertex, edge, directions[i], edge_quals, vertex_quals);
-		stage->vertex_selectivity = clauselist_selectivity(root,
-			vertex_selectivity_quals, vertex_rtis[i + 1], JOIN_INNER, NULL);
-		list_free(vertex_selectivity_quals);
+		stage->vertex_selectivity = pgq_vertex_selectivity(root, vertex, edge,
+			directions[i], edge_quals, estimate->endpoint_ndistinct[i], &closure);
+		if (vertex_bound)
+		{
+			/* A degree-one backtrack can deterministically return to the
+			 * bound point. Do not assume independent uniform keys there. */
+			stage->vertex_selectivity = idp && estimate->fallback_fanouts[i] > 1.0 ?
+				closure : 1.0;
+		}
 		stage->binding_selectivity = clauselist_selectivity(root, binding_quals,
 			0, JOIN_INNER, NULL);
 		cost_qual_eval(&stage->edge_cost, edge_quals, root);
@@ -2188,6 +2216,7 @@ pgq_prepare_join_rows(PlannerInfo *root, List **prefixes, List **estimates)
 		list_length(program->variables) != 2 * hops + 1 ||
 		list_length(program->path_constraints) != 1 ||
 		linitial_node(GgcPathConstraint, program->path_constraints)->mode != GGC_WALK ||
+		linitial_node(GgcPathConstraint, program->path_constraints)->scope_kind != GGC_SCOPE_PATH ||
 		root->join_info_list || root->placeholder_list)
 		return;
 	first = linitial_node(GgcFixedHop, program->hops);
@@ -2433,12 +2462,85 @@ graph_upper_paths(PlannerInfo *root, UpperRelationKind stage,
 	}
 }
 
+/* A split may use only fully admitted, oppositely directed chains.  Keep
+ * the descriptor separate from Path structs, which add_path can release. */
+typedef struct PgqMeetArm
+{
+	CustomPath *path;
+	GgcGraphStageCost *stages;
+} PgqMeetArm;
+
+/*
+ * Avoid the ordinary join search only for a single selective graph.  Keep
+ * outer compositions, short queries, DISTINCT, and unanchored scans in the
+ * ordinary cost tournament. One-ended simple chains have their own policy.
+ */
+static bool
+pgq_direct_idp_eligible(PlannerInfo *root, GgcFixedProgram *program)
+{
+	int			n = list_length(program->hops);
+	int			anchors = 0;
+	bool		interior = false;
+	GgcFixedHop *first;
+	GgcFixedHop *last;
+
+	if (!enable_graph_idp || graph_btree_max_candidates <= 1 ||
+		n < PGQ_AUTO_MEET_MIN_HOPS || n > GGC_IDP_MAX_EDGES ||
+		root->parse->distinctClause || root->parse->sortClause ||
+		root->parse->hasAggs || root->parse->hasWindowFuncs ||
+		root->parse->hasSubLinks || root->parse->hasTargetSRFs ||
+		root->parse->groupClause || root->parse->setOperations ||
+		list_length(program->path_constraints) != 1)
+		return false;
+	first = linitial_node(GgcFixedHop, program->hops);
+	last = llast_node(GgcFixedHop, program->hops);
+	foreach_node(GgcVariable, v, program->variables)
+	{
+		int			rti = v->fallback_rti;
+
+		if (rti <= 0 || rti >= root->simple_rel_array_size ||
+			!root->simple_rel_array[rti])
+			return false;
+		if (v->entity_kind == GGC_VERTEX &&
+			pgq_single_anchor(root, root->simple_rel_array[rti]))
+		{
+			anchors++;
+			interior |= v->variable_id != first->input_variable &&
+				v->variable_id != last->output_variable;
+		}
+	}
+	if (n < PGQ_AUTO_LONG_CHAIN_HOPS)
+		return graph_btree_max_candidates >= 3 && anchors == 2 && !interior;
+	return anchors >= 2 || interior ||
+		(anchors && (list_length(program->variables) != 2 * n + 1 ||
+					 linitial_node(GgcPathConstraint, program->path_constraints)->scope_kind == GGC_SCOPE_PATTERN));
+}
+
+/* Do not bypass ordinary planning for a broad traversal just because
+ * it fits in memory.  If even one arm's estimated CPU work alone exceeds
+ * scanning all inputs, let the full tournament compare it with joins.
+ * Include the streamed last stage in work but not in frontier memory. */
+static bool
+pgq_idp_prefix_fits(const GgcGraphStageCost *stages, int n, Cost scan_cost)
+{
+	double		bytes = 0;
+	double		edges = 0;
+
+	for (int i = 0; i < n; i++)
+	{
+		edges += stages[i].logical_edges;
+		if (i + 1 < n)
+			bytes += stages[i].next_bindings * (128.0 + 16.0 * (i + 1));
+	}
+	return bytes <= work_mem * 1024.0 && edges * cpu_tuple_cost <= scan_cost;
+}
+
 static void
 test_pgq_add_path(PlannerInfo *root, RelOptInfo *joinrel,
 					   RelOptInfo *outerrel, RelOptInfo *innerrel,
 					   JoinType jointype, JoinPathExtraData *extra,
 					   GgcFixedProgram *program, int anchor_position,
-					   bool endpoint_only)
+					   bool endpoint_only, bool idp, PgqMeetArm *arm)
 {
 	int		   *stage_rtis;
 	int		   *vertex_rtis;
@@ -2458,7 +2560,9 @@ test_pgq_add_path(PlannerInfo *root, RelOptInfo *joinrel,
 	PgqStageIndexes *index_choices = NULL;
 	bool		undirected = false;
 	bool		bound_keys = false;
-	bool		canonical = program == root->parse->graph_program;
+	bool		canonical = program && program == root->parse->graph_program &&
+		list_length(program->path_constraints) == 1 &&
+		linitial_node(GgcPathConstraint, program->path_constraints)->scope_kind == GGC_SCOPE_PATH;
 	bool		native_btree_cost;
 
 	if (!program || root->parse->graph_program_disabled ||
@@ -2593,7 +2697,7 @@ test_pgq_add_path(PlannerInfo *root, RelOptInfo *joinrel,
 	pgq_fallback_estimates(root, stage_rtis, vertex_rtis, input_positions,
 		directions, &request.estimate);
 	pgq_stage_qual_estimates(root, program, stage_rtis, vertex_rtis,
-		input_positions, directions, local_rinfos, residual, &request.estimate);
+		input_positions, directions, local_rinfos, residual, idp, &request.estimate);
 	request.methods = &pgq_fixed_path_methods;
 	if (!GgcCreateGraphPath(&request, root->planner_cxt, &result))
 	{
@@ -2681,6 +2785,19 @@ test_pgq_add_path(PlannerInfo *root, RelOptInfo *joinrel,
 		result.path->path.total_cost += cost;
 	}
 	pgq_cost_fixed_startup(anchor_path, request.estimate.endpoint_sets, &result);
+	if (arm && !bound_keys && !undirected && !request.estimate.endpoint_sets &&
+		!residual && !request.required_outer)
+	{
+		arm->path = palloc(sizeof(CustomPath));
+		*arm->path = *result.path;
+		arm->stages = result.cost.stages;
+	}
+	if (idp && route_auto_active && route_region(root)->direct_idp &&
+		(result.cost.stage_count < PGQ_AUTO_LONG_CHAIN_HOPS ||
+		 !pgq_single_anchor(root, request_rel) ||
+		 !pgq_idp_prefix_fits(result.cost.stages, result.cost.stage_count,
+							  route_region(root)->input_scan_cost)))
+		return;
 	if (route_auto_active && !endpoint_only && request.estimate.endpoint_sets &&
 		pgq_single_anchor(root, anchor_path->parent))
 	{
@@ -2752,7 +2869,7 @@ test_pgq_set_join_pathlist(PlannerInfo *root, RelOptInfo *joinrel,
 			{
 				cbo_config = region->config;
 				test_pgq_add_path(root, joinrel, outerrel, innerrel, jointype, extra,
-					root->parse->graph_program, -1, false);
+					root->parse->graph_program, -1, false, false, NULL);
 			}
 		}
 		PG_FINALLY();
@@ -2764,7 +2881,7 @@ test_pgq_set_join_pathlist(PlannerInfo *root, RelOptInfo *joinrel,
 	}
 	else
 		test_pgq_add_path(root, joinrel, outerrel, innerrel, jointype, extra,
-			root->parse->graph_program, -1, false);
+			root->parse->graph_program, -1, false, false, NULL);
 }
 
 /*
@@ -2785,6 +2902,7 @@ route_graph_join_search(PlannerInfo *root, int levels_needed, List *initial_rels
 	SpecialJoinInfo *sjinfo = NULL;
 	JoinPathExtraData extra = {0};
 	RouteRegionConfig *automatic = NULL;
+	bool		direct_idp = false;
 
 	/* Recursive planner calls without the hint retain standard behavior.
 	 * The installed hook is restored even on ERROR by route_planner. */
@@ -2798,10 +2916,13 @@ route_graph_join_search(PlannerInfo *root, int levels_needed, List *initial_rels
 			root->hasPseudoConstantQuals || root->tuple_fraction > 0 ||
 			root->join_rel_list || root->join_rel_hash || root->join_rel_level ||
 			program->native_access || enable_graph_age_adjacency ||
-			list_length(program->hops) < PGQ_AUTO_CHAIN_MIN_HOPS ||
-			levels_needed != 2 * list_length(program->hops) + 1 ||
-			list_length(root->parse->distinctClause) != 1 ||
-			list_length(root->processed_tlist) != 1)
+			list_length(program->hops) < PGQ_AUTO_CHAIN_MIN_HOPS)
+			goto ordinary_search;
+		direct_idp = pgq_direct_idp_eligible(root, program);
+		if (!direct_idp &&
+			(levels_needed != 2 * list_length(program->hops) + 1 ||
+			 list_length(root->parse->distinctClause) != 1 ||
+			 list_length(root->processed_tlist) != 1))
 			goto ordinary_search;
 		automatic = route_region(root);
 		if (!automatic->eligible || automatic->considered || automatic->distinct_path)
@@ -2846,7 +2967,7 @@ route_graph_join_search(PlannerInfo *root, int levels_needed, List *initial_rels
 	if (route_active == ROUTE_BTREE &&
 		(program->native_access || root->parse->hasRowSecurity))
 		return pgq_native_join_search(root, program, false);
-	if (automatic && !route_configure(program, &automatic->config))
+	if (automatic && !direct_idp && !route_configure(program, &automatic->config))
 		goto ordinary_search;
 
 	foreach_ptr(RelOptInfo, rel, initial_rels)
@@ -2873,7 +2994,17 @@ route_graph_join_search(PlannerInfo *root, int levels_needed, List *initial_rels
 	/* Reuse the exact same security/key/qual/output admission and costs.
 	 * NULL physical children are safe only for these nonparameterized inputs;
 	 * GgcCreateGraphPath obtains the sole executable child from the anchor. */
-	if (automatic)
+	if (direct_idp)
+	{
+		automatic->input_scan_cost = 0;
+		foreach_ptr(RelOptInfo, rel, initial_rels)
+			automatic->input_scan_cost += rel->pages * seq_page_cost +
+				rel->tuples * cpu_tuple_cost;
+		automatic->direct_idp = true;
+		test_pgq_set_join_pathlist(root, graphrel, NULL, NULL, JOIN_INNER, &extra);
+		automatic->direct_idp = false;
+	}
+	else if (automatic)
 	{
 		TestCboConfig saved_cbo = cbo_config;
 
@@ -2882,20 +3013,25 @@ route_graph_join_search(PlannerInfo *root, int levels_needed, List *initial_rels
 		 * still leave ordinary search free to consider other graph orders. */
 		cbo_config = automatic->config;
 		test_pgq_add_path(root, graphrel, NULL, NULL, JOIN_INNER, &extra,
-						  program, 0, true);
+						  program, 0, true, false, NULL);
 		cbo_config = saved_cbo;
+	}
+	else
+		test_pgq_set_join_pathlist(root, graphrel, NULL, NULL, JOIN_INNER, &extra);
+	if (automatic)
+	{
 		/* No competitor can discard this path. Keep its actual identity so
 		 * graph_upper_paths can remove a redundant Sort/Unique pair. */
 		if (graphrel->pathlist == NIL)
 		{
+			/* Reopen the ordinary graph/relational cost tournament. */
+			automatic->considered = false;
 			root->join_rel_list = NIL;
 			root->join_rel_hash = NULL;
 			goto ordinary_search;
 		}
 		automatic->considered = true;
 	}
-	else
-		test_pgq_set_join_pathlist(root, graphrel, NULL, NULL, JOIN_INNER, &extra);
 	if (graphrel->pathlist == NIL && route_active == ROUTE_BTREE)
 		return pgq_native_join_search(root, program, false);
 	if (graphrel->pathlist == NIL)
@@ -3228,8 +3364,9 @@ pgq_plan_fixed_path(PlannerInfo *root, RelOptInfo *rel,
 	if (join_mode)
 		cbo_diagnostic.plan_builds++;
 
-	if (list_length(custom_plans) != 1)
-		elog(ERROR, "GraphExpandFixed needs exactly one anchor child");
+	if (list_length(custom_plans) !=
+		(join_mode && list_length(lthird_node(List, best_path->custom_private)) == PGQ_JOIN_MEET_FIELDS ? 2 : 1))
+		elog(ERROR, "unexpected number of GraphExpandFixed anchor children");
 	subplan = (Plan *) linitial(custom_plans);
 	scan->scan.plan.targetlist = tlist;
 	scan->scan.plan.qual = residual;
@@ -3267,6 +3404,8 @@ pgq_plan_fixed_path(PlannerInfo *root, RelOptInfo *rel,
 		List	   *stage_rtis = list_nth_node(List, metadata, 14);
 		List	   *vertex_rtis = list_length(metadata) > 15 ?
 			list_nth_node(List, metadata, 15) : NIL;
+		int			meet = list_length(metadata) == PGQ_JOIN_MEET_FIELDS ?
+			intVal(list_nth(metadata, PGQ_JOIN_MEET)) : 0;
 		List	   *mappings = NIL;
 		List	   *scan_tlist;
 		List	   *local_mappings = NIL;
@@ -3292,6 +3431,21 @@ pgq_plan_fixed_path(PlannerInfo *root, RelOptInfo *rel,
 			lfirst(list_nth_cell(metadata, 16)) = makeInteger(anchor_column);
 		else
 			metadata = lappend(metadata, makeInteger(anchor_column));
+		if (meet)
+		{
+			Index		rti = intVal(llast(vertex_rtis));
+			AttrNumber	key = pgq_key_attnum(root->parse->graph_program, rti);
+			AttrNumber	resno = InvalidAttrNumber;
+			Plan	   *right = lsecond(custom_plans);
+
+			foreach_node(TargetEntry, tle, right->targetlist)
+				if (IsA(tle->expr, Var) && castNode(Var, tle->expr)->varno == rti &&
+					castNode(Var, tle->expr)->varattno == key)
+					resno = tle->resno;
+			if (resno == InvalidAttrNumber)
+				elog(ERROR, "GraphExpandFixed right anchor child lost its key");
+			lfirst(list_nth_cell(metadata, PGQ_JOIN_RIGHT_KEY)) = makeInteger(resno);
+		}
 		lthird(scan->custom_private) = metadata;
 
 		if (local_quals)
@@ -3354,15 +3508,17 @@ pgq_plan_fixed_path(PlannerInfo *root, RelOptInfo *rel,
 				if (var->varno == intVal(rti_node))
 				{
 					List *stage_spec = list_nth_node(List, serialized_stages, stage);
-					bool incoming = intVal(lsecond(stage_spec)) == GGC_IN;
+					/* A right half is physically walked in reverse. */
+					bool incoming = (intVal(lsecond(stage_spec)) == GGC_IN) !=
+						(meet && stage >= meet);
 					bool undirected = pgq_stage_undirected(stage_spec);
 					bool mapped = list_length(stage_spec) == PGQ_STAGE_FIELDS;
 					AttrNumber identity = mapped ? intVal(list_nth(stage_spec, PGQ_STAGE_IDENTITY)) : 1;
 					AttrNumber source = mapped ? intVal(list_nth(stage_spec, PGQ_STAGE_SOURCE)) : 2;
 					AttrNumber destination = mapped ? intVal(list_nth(stage_spec, PGQ_STAGE_DESTINATION)) : 3;
 					AttrNumber payload = mapped ? intVal(list_nth(stage_spec, PGQ_STAGE_PAYLOAD)) : 4;
-					int input = list_length(metadata) > 17 ?
-						intVal(list_nth(list_nth_node(List, metadata, 17), stage)) : stage;
+					int input = list_length(metadata) > PGQ_JOIN_INPUTS ?
+						intVal(list_nth(list_nth_node(List, metadata, PGQ_JOIN_INPUTS), stage)) : stage;
 
 					if (var->varattno == identity)
 					{

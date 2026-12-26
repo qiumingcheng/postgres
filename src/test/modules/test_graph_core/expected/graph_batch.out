@@ -1,6 +1,6 @@
 \pset format unaligned
 \pset tuples_only on
-CREATE TABLE ggc_batch_edge(id bigint PRIMARY KEY,src bigint NOT NULL,dst bigint NOT NULL,payload text) WITH(fillfactor=40);
+CREATE TEMP TABLE ggc_batch_edge(id bigint PRIMARY KEY,src bigint NOT NULL,dst bigint NOT NULL,payload text) WITH(fillfactor=40);
 CREATE INDEX ggc_batch_out ON ggc_batch_edge(src);
 INSERT INTO ggc_batch_edge VALUES (1,10,20,'a'),(2,10,30,'b'),(3,20,40,'c'),(4,30,50,'d');
 UPDATE ggc_batch_edge SET payload='hot' WHERE id=1;

@@ -315,7 +315,9 @@ decode_join(GgcPgqPlan *plan, List *wire)
 	int count = list_length(wire);
 	List *vertices;
 
-	if ((count != 17 && count != 23) || integer_field(wire, 0, "join flag") != 1)
+	if ((count != PGQ_JOIN_BASE_FIELDS && count != PGQ_JOIN_SEARCH_FIELDS &&
+		 count != PGQ_JOIN_IDP_FIELDS && count != PGQ_JOIN_MEET_FIELDS) ||
+		integer_field(wire, 0, "join flag") != 1)
 		invalid_plan("join metadata length or mode");
 	join->logical_state = bounded_field(wire, 1, GGC_STATS_ABSENT, GGC_STATS_INVALID, "logical statistics state");
 	join->physical_state = bounded_field(wire, 2, GGC_STATS_ABSENT, GGC_STATS_INVALID, "physical statistics state");
@@ -335,10 +337,10 @@ decode_join(GgcPgqPlan *plan, List *wire)
 	if (vertices != NIL)
 		join->vertex_rtis = decode_rtis(vertices, plan->stage_count + 1, "vertex rtis");
 	plan->options.anchor_attnum = bounded_field(wire, 16, 1, PG_INT16_MAX, "anchor column");
-	if (count == 23)
+	if (count >= PGQ_JOIN_SEARCH_FIELDS)
 	{
-		List *inputs = list_field(wire, 17, "input positions");
-		List *matches = list_field(wire, 18, "match positions");
+		List *inputs = list_field(wire, PGQ_JOIN_INPUTS, "input positions");
+		List *matches = list_field(wire, PGQ_JOIN_MATCHES, "match positions");
 
 		if (list_length(inputs) != (int) plan->stage_count ||
 			list_length(matches) != (int) plan->stage_count)
@@ -351,10 +353,22 @@ decode_join(GgcPgqPlan *plan, List *wire)
 			join->input_positions[i] = bounded_field(inputs, i, 0, i, "input binding position");
 			join->match_positions[i] = bounded_field(matches, i, -1, i, "matched binding position");
 		}
-		join->anchor_position = bounded_field(wire, 19, 0, plan->stage_count, "anchor position");
-		join->candidates = bounded_field(wire, 20, 1, INT_MAX, "candidate count");
-		join->candidate_budget = bounded_field(wire, 21, 1, INT_MAX, "candidate budget");
-		join->enumeration_limited = bounded_field(wire, 22, 0, 1, "enumeration flag");
+		join->anchor_position = bounded_field(wire, PGQ_JOIN_ANCHOR, 0, plan->stage_count, "anchor position");
+		join->candidates = bounded_field(wire, PGQ_JOIN_TRIED, 1, INT_MAX, "candidate count");
+		join->candidate_budget = bounded_field(wire, PGQ_JOIN_BUDGET, 1, INT_MAX, "candidate budget");
+		join->enumeration_limited = bounded_field(wire, PGQ_JOIN_LIMITED, 0, 1, "enumeration flag");
+		if (count >= PGQ_JOIN_IDP_FIELDS)
+		{
+			join->idp_transitions = bounded_field(wire, PGQ_JOIN_TRANSITIONS, 1, INT_MAX, "IDP transitions");
+			join->idp_states = bounded_field(wire, PGQ_JOIN_STATES, 1, INT_MAX, "IDP states");
+			join->idp_rounds = bounded_field(wire, PGQ_JOIN_ROUNDS, 1, plan->stage_count, "IDP rounds");
+			join->direct_idp = bounded_field(wire, PGQ_JOIN_DIRECT, 0, 1, "direct IDP");
+			if (count == PGQ_JOIN_MEET_FIELDS)
+			{
+				join->meet_position = bounded_field(wire, PGQ_JOIN_MEET, 1, plan->stage_count - 1, "meet position");
+				join->meet_attnum = bounded_field(wire, PGQ_JOIN_RIGHT_KEY, 1, PG_INT16_MAX, "right anchor column");
+			}
+		}
 	}
 }
 
@@ -481,8 +495,6 @@ GgcPgqDecodeFixedPlan(const CustomScan *scan)
 	stages = list_field(payload, 0, "stage list");
 	if (list_length(stages) < 1 || list_length(stages) > PG_INT16_MAX)
 		invalid_plan("stage count");
-	if (list_length(node_list(scan->custom_plans, "anchor children")) != 1)
-		invalid_plan("anchor child count");
 	plan = palloc0(sizeof(*plan));
 	plan->version = GGC_PGQ_PLAN_VERSION;
 	plan->join_mode = fields >= 4;
@@ -526,6 +538,23 @@ GgcPgqDecodeFixedPlan(const CustomScan *scan)
 			if (!needed)
 				plan->stages[i].payload_attnum = InvalidAttrNumber;
 		}
+	}
+	if (list_length(node_list(scan->custom_plans, "anchor children")) !=
+		(plan->join.meet_position ? 2 : 1))
+		invalid_plan("anchor child count");
+	if (plan->join.meet_position)
+	{
+		if (plan->endpoint_set || plan->has_reverse || expressions ||
+			plan->property_count || !plan->join.vertex_rtis ||
+			plan->join.required_outer || plan->join.anchor_position != 0)
+			invalid_plan("two-anchor meet contract");
+		for (uint32 i = 0; i < plan->stage_count; i++)
+			if (plan->join.input_positions[i] != i || plan->join.match_positions[i] != -1)
+				invalid_plan("nonlinear meet path");
+		for (int i = 0; i < plan->output_count; i++)
+			if (plan->outputs[i].kind != GGC_PGQ_OUTPUT_VERTEX &&
+				plan->outputs[i].kind != GGC_PGQ_OUTPUT_EDGE)
+				invalid_plan("non-key meet output");
 	}
 	if (expressions != 0 && expressions != 2 * (int) plan->stage_count &&
 		expressions != 3 * (int) plan->stage_count)

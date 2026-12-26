@@ -17,6 +17,8 @@ GgcGraphIndexAllowedHook ggc_graph_index_allowed_hook = NULL;
 GgcGraphSubqueryBoundaryHook ggc_graph_subquery_boundary_hook = NULL;
 GgcGraphKeepBindingsHook ggc_graph_keep_bindings_hook = NULL;
 bool enable_graph_btree = false;
+bool enable_graph_idp = true;
+int graph_idp_max_states = 32768;
 int graph_btree_max_candidates = 8;
 
 bool

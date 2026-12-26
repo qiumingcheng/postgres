@@ -435,6 +435,8 @@
 #enable_memoize = on
 #enable_graph_age_adjacency = off # opt-in, requires explicitly loaded AGE
 #enable_graph_btree = off # opt-in, cost-based SQL/PGQ graph candidates
+#enable_graph_idp = on           # bounded search within graph B-tree planning
+#graph_idp_max_states = 32768    # maximum transitions per region
 #graph_btree_max_candidates = 8 # 1 retains the written graph order
 #enable_mergejoin = on
 #enable_nestloop = on
