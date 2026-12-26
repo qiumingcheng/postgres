@@ -64,6 +64,42 @@ route_uses_btree(void)
 	return route_active == ROUTE_BTREE || route_auto_active;
 }
 
+/*
+ * A bare count(*) over a single DISTINCT subquery observes neither the order
+ * of the endpoint set nor any bindings discarded below DISTINCT.  Check the
+ * wrapper both before installing the AUTO hook and at the subquery boundary.
+ * The child planner still has to prove the complete endpoint-set contract.
+ */
+static bool
+pgq_counts_distinct_subquery(Query *query)
+{
+	RangeTblRef *ref;
+	RangeTblEntry *rte;
+	TargetEntry *tle;
+	Aggref	   *agg;
+
+	if (query->commandType != CMD_SELECT || !query->hasAggs ||
+		query->hasSubLinks || query->hasRowSecurity || query->cteList ||
+		query->groupClause || query->groupingSets || query->havingQual ||
+		query->distinctClause || query->setOperations || query->sortClause ||
+		query->limitCount || query->limitOffset || query->rowMarks ||
+		!query->jointree || query->jointree->quals ||
+		list_length(query->jointree->fromlist) != 1 ||
+		!IsA(linitial(query->jointree->fromlist), RangeTblRef) ||
+		list_length(query->targetList) != 1)
+		return false;
+	ref = linitial_node(RangeTblRef, query->jointree->fromlist);
+	rte = rt_fetch(ref->rtindex, query->rtable);
+	if (rte->rtekind != RTE_SUBQUERY || rte->lateral || rte->security_barrier ||
+		!rte->subquery || list_length(rte->subquery->distinctClause) != 1)
+		return false;
+	tle = linitial_node(TargetEntry, query->targetList);
+	if (tle->resjunk || !IsA(tle->expr, Aggref))
+		return false;
+	agg = castNode(Aggref, tle->expr);
+	return agg->aggfnoid == F_COUNT_ && agg->aggstar && !agg->aggfilter;
+}
+
 static void
 route_error(const char *detail)
 {
@@ -658,7 +694,7 @@ route_planner(Query *parse, const char *source, int options,
 			 * it until join search.  Do not displace other join plugins. */
 			if (route_auto_active && search.count == 1 && !search.unsupported &&
 				list_length(search.program->hops) >= PGQ_AUTO_CHAIN_MIN_HOPS &&
-				(parse->distinctClause ||
+				(parse->distinctClause || pgq_counts_distinct_subquery(parse) ||
 				 (enable_graph_idp && graph_btree_max_candidates > 1 &&
 				  list_length(search.program->hops) >= PGQ_AUTO_MEET_MIN_HOPS &&
 				  list_length(search.program->hops) <= GGC_IDP_MAX_EDGES)) &&

@@ -1225,6 +1225,19 @@ find_pgq_quals(GgcFixedProgram *program, List *available,
 	return true;
 }
 
+/* Preserve the subquery boundary.  Only the local DISTINCT can establish
+ * uniqueness, never a count of the original (bag-valued) graph result. */
+static bool
+pgq_endpoint_query_level(PlannerInfo *root)
+{
+	PlannerInfo *parent = root->parent_root;
+
+	return !parent ||
+		(route_uses_btree() && !parent->parent_root &&
+		 list_length(root->parse->distinctClause) == 1 &&
+		 pgq_counts_distinct_subquery(parent->parse));
+}
+
 static bool
 pgq_maybe_enable_endpoint_set(PlannerInfo *root, RelOptInfo *joinrel,
 							 const int *vertex_rtis, CustomPath *path)
@@ -1236,18 +1249,20 @@ pgq_maybe_enable_endpoint_set(PlannerInfo *root, RelOptInfo *joinrel,
 	List *options;
 	Size bytes;
 
-	/* A deliberately narrow proof: this entire top-level SELECT requests
-	 * only DISTINCT final-vertex bigint keys. No path output, aggregate,
+	/* A deliberately narrow proof: this entire SELECT level requests
+	 * only DISTINCT final-vertex integer keys. No path output, aggregate,
 	 * window, SRF, lateral parameter, or sibling relation can observe the
 	 * discarded multiplicities. Leave the outer DISTINCT in place because
 	 * separate anchor bindings can still reach the same terminal key. */
-	if (root->parent_root || query->commandType != CMD_SELECT ||
+	if (!pgq_endpoint_query_level(root) || query->commandType != CMD_SELECT ||
 		query->hasDistinctOn || list_length(query->distinctClause) != 1 ||
 		query->hasAggs || query->hasWindowFuncs || query->hasTargetSRFs ||
 		query->hasSubLinks || query->hasModifyingCTE || query->setOperations ||
 		query->groupClause || query->groupingSets || query->havingQual ||
 		query->windowClause || query->cteList || query->rowMarks ||
-		query->limitCount || query->limitOffset ||
+		/* OFFSET 0 can fence the counted subquery without removing rows. */
+		query->limitCount || (query->limitOffset &&
+							  (!root->parent_root || limit_needed(query))) ||
 		!bms_equal(joinrel->relids, root->all_baserels) ||
 		list_length(root->processed_tlist) != 1 ||
 		list_length(joinrel->reltarget->exprs) != 1)
@@ -2384,7 +2399,7 @@ graph_upper_paths(PlannerInfo *root, UpperRelationKind stage,
 
 	if (previous_graph_upper_paths_hook)
 		previous_graph_upper_paths_hook(root, stage, input_rel, output_rel, extra);
-	if (stage != UPPERREL_DISTINCT || root->parent_root)
+	if (stage != UPPERREL_DISTINCT || !pgq_endpoint_query_level(root))
 		return;
 	candidates = input_rel->pathlist;
 	/* A slightly dearer join may still be cheaper than join + DISTINCT.
@@ -2419,7 +2434,7 @@ graph_upper_paths(PlannerInfo *root, UpperRelationKind stage,
 		 * A sorted DISTINCT path can beat the unordered alternative under
 		 * add_path's fuzzy cost comparison because it has useful pathkeys.
 		 * Once uniqueness is proven, that ordering is useful here only for
-		 * an explicit ORDER BY: this hook handles only the top-level query.
+		 * an explicit ORDER BY: a count(*) wrapper needs no ordering.
 		 * Remove the redundant Unique paths before adding their replacements,
 		 * retaining their sorts only when there is an ordering consumer.
 		 * Otherwise fuzzy dominance can discard the cheaper unordered path
@@ -2912,7 +2927,7 @@ route_graph_join_search(PlannerInfo *root, int levels_needed, List *initial_rels
 		 * us discard a rejected metadata spine without disturbing DP or
 		 * GEQO (which also builds temporary sets of joinrels). */
 		if (!program || root->parse->graph_program_disabled ||
-			root->parent_root || root->parse->hasRowSecurity ||
+			!pgq_endpoint_query_level(root) || root->parse->hasRowSecurity ||
 			root->hasPseudoConstantQuals || root->tuple_fraction > 0 ||
 			root->join_rel_list || root->join_rel_hash || root->join_rel_level ||
 			program->native_access || enable_graph_age_adjacency ||

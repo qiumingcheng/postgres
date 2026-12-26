@@ -33,8 +33,7 @@ ANALYZE v;
 ANALYZE e;
 ANALYZE f;
 
--- Run the original query at top level. An aggregate or subquery wrapper
--- around GRAPH_TABLE would change eligibility for the DISTINCT proof.
+-- Explain the original query, including any wrapper under test.
 CREATE FUNCTION pg_temp.chain_check(q text,want bigint[],mode text,skips int DEFAULT NULL)
 RETURNS void LANGUAGE plpgsql AS $$
 DECLARE p jsonb; node jsonb; r record; got bigint[]='{}'; direct boolean;
@@ -50,6 +49,9 @@ BEGIN
                   node->>'Graph Prefix Representation' LIKE 'exact-k WALK endpoint sets%',false);
  IF (mode='auto' AND (NOT direct OR p->0 ? 'Graph Route Forced' OR
                      p->0->'Plan'->>'Node Type'<>'Custom Scan')) OR
+    (mode='count' AND (NOT direct OR p->0 ? 'Graph Route Forced' OR
+                      p->0->'Plan'->>'Node Type'<>'Aggregate')) OR
+    (mode='no_set' AND node->>'Graph Prefix Representation' LIKE 'exact-k WALK endpoint sets%') OR
     (mode='fallback' AND direct) OR (mode='ordinary' AND node IS NOT NULL) OR
     (mode='btree' AND (node IS NULL OR p->0->>'Graph Route' IS DISTINCT FROM 'btree')) THEN
    RAISE EXCEPTION 'unexpected % plan for %: %',mode,q,p;
@@ -71,6 +73,7 @@ DECLARE
  -[e1 IS e]->(b IS v)-[e2 IS e]->(c IS v)-[e3 IS e]->(d IS v)
  -[e4 IS e]->(h IS v)-[e5 IS e]->(z IS v) COLUMNS(z.id AS endpoint)) gt$query$;
  other text; six text; expected bigint[]=ARRAY[13,14,15];
+ counted text='SELECT count(*) AS endpoint FROM ('||q||') t';
 BEGIN
  PERFORM pg_temp.chain_check(q,expected,'auto');
  PERFORM pg_temp.chain_check('/*+ GraphRoute(relational) */ '||q,expected,'ordinary');
@@ -96,8 +99,25 @@ BEGIN
  PERFORM pg_temp.chain_check(replace(q,'SELECT DISTINCT','SELECT'),
                             ARRAY[13::bigint]||array_fill(14::bigint,ARRAY[5])||
                             array_fill(15::bigint,ARRAY[10]),'fallback');
+ -- Only the child DISTINCT may discard path multiplicity.  The wrapper
+ -- still counts every distinct endpoint, including through an OFFSET fence.
+ PERFORM pg_temp.chain_check(counted,ARRAY[3],'count');
+ PERFORM pg_temp.chain_check(replace(counted,') t',' OFFSET 0) t'),ARRAY[3],'count');
+ PERFORM pg_temp.chain_check(replace(counted,'a.id=13','a.id=16'),ARRAY[0],'count');
+ PERFORM pg_temp.chain_check(replace(counted,'SELECT DISTINCT','SELECT'),ARRAY[16],'no_set');
+ PERFORM pg_temp.chain_check(replace(counted,') t',' OFFSET 1) t'),ARRAY[2],'no_set');
+ PERFORM pg_temp.chain_check(replace(counted,') t',' LIMIT 1) t'),ARRAY[1],'no_set');
+ PERFORM pg_temp.chain_check(replace(counted,'count(*)','count(*) FILTER (WHERE endpoint>13)'),
+                            ARRAY[2],'no_set');
+ PERFORM pg_temp.chain_check('/*+ GraphRoute(relational) */ '||counted,ARRAY[3],'ordinary');
+ PERFORM pg_temp.chain_check('/*+ GraphRoute(btree) */ '||counted,ARRAY[3],'btree');
+ -- The endpoint shortcut is independent of the IDP search budget.
+ PERFORM set_config('enable_graph_idp','off',true);
+ PERFORM pg_temp.chain_check(counted,ARRAY[3],'count');
+ PERFORM set_config('enable_graph_idp','on',true);
  PERFORM set_config('enable_graph_btree','off',true);
  PERFORM pg_temp.chain_check(q,expected,'ordinary');
+ PERFORM pg_temp.chain_check(counted,ARRAY[3],'ordinary');
  PERFORM set_config('enable_graph_btree','on',true);
  -- A rejected trial must not leave any prefix joinrels in GEQO or DP.
  PERFORM set_config('geqo','on',true);
@@ -107,6 +127,7 @@ BEGIN
  PERFORM pg_temp.chain_check(q||' ORDER BY endpoint DESC LIMIT 2',ARRAY[14,15],'fallback');
  -- Retain an explicitly requested order even after eliminating DISTINCT.
  PERFORM set_config('enable_hashagg','off',true);
+ PERFORM pg_temp.chain_check(replace(counted,') t',' ORDER BY endpoint DESC) t'),ARRAY[3],'count');
  other:='';
  FOR six IN EXECUTE q||' ORDER BY endpoint DESC' LOOP
    other:=other||six||',';
@@ -123,6 +144,7 @@ BEGIN
  ANALYZE e;
  DROP INDEX e_src;
  PERFORM pg_temp.chain_check(q,expected,'ordinary');
+ PERFORM pg_temp.chain_check(counted,ARRAY[3],'ordinary');
 END $$;
 
 -- The two equally sized frontiers are disjoint and alternate signs.
