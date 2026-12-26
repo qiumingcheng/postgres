@@ -13,6 +13,16 @@
 #include "miscadmin.h"
 #include "utils/memutils.h"
 
+/* Each right binding consumes one budgeted slot. Equal keys share a
+ * multiplicity and one visibility verdict within this build batch only. */
+typedef struct MeetKey
+{
+	int64		id;
+	uint32		copies;
+	bool		checked;
+	bool		visible;
+} MeetKey;
+
 struct GgcMeetState
 {
 	MemoryContext context;
@@ -25,6 +35,7 @@ struct GgcMeetState
 	int64	   *records;
 	uint32	   *links;
 	uint32	   *buckets;
+	Size		row_bytes;
 	uint32		stride;			/* int64s per record, including the key */
 	uint32		capacity;
 	uint32		allocated;
@@ -37,13 +48,18 @@ struct GgcMeetState
 	int64	   *vertices;
 	int64	   *edges;
 	GgcFixedResult output;
+
+	bool		key_only;
+	uint32		pending;
+	int64		current_key;
+	uint64		vertex_checks;
 	uint64		batches;
 	uint64		rows;
 };
 
 GgcMeetState *
 GgcMeetBegin(GgcFixedState *left, GgcFixedState *right,
-			 uint32 left_hops, uint32 right_hops, Size hash_budget)
+			 uint32 left_hops, uint32 right_hops, Size hash_budget, bool key_only)
 {
 	MemoryContext context;
 	GgcMeetState *state;
@@ -64,12 +80,19 @@ GgcMeetBegin(GgcFixedState *left, GgcFixedState *right,
 	state->right = right;
 	state->left_hops = left_hops;
 	state->right_hops = right_hops;
-	state->stride = 2 * right_hops + 1;
-	state->capacity = Min(hash_budget, MaxAllocSize) / GgcMeetRowBytes(state->right_hops);
+	StaticAssertStmt(sizeof(MeetKey) % sizeof(int64) == 0, "unaligned graph meet key");
+	state->key_only = key_only && GgcFixedCanDeferMeet(left, right);
+	state->stride = state->key_only ? sizeof(MeetKey) / sizeof(int64) : 2 * right_hops + 1;
+	state->row_bytes = state->key_only ? sizeof(MeetKey) + 2 * sizeof(uint32) :
+		GgcMeetRowBytes(right_hops);
+	state->capacity = Min(hash_budget, MaxAllocSize) / state->row_bytes;
 	if (state->capacity == 0)
 		ereport(ERROR,
 				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 				 errmsg("graph meet hash budget cannot hold one binding")));
+
+	if (state->key_only)
+		return state;
 
 	hops = left_hops + right_hops;
 	state->vertices = MemoryContextAlloc(context, (hops + 1) * sizeof(int64));
@@ -84,7 +107,23 @@ GgcMeetBegin(GgcFixedState *left, GgcFixedState *right,
 	return state;
 }
 
-/* Copy the borrowed right path in output order, starting at the meet key. */
+/* Positions in the collision chains are one-based. Compare full keys, not
+ * hash values. An all-equal batch costs one comparison per insertion. */
+static MeetKey *
+meet_find_key(GgcMeetState *state, int64 key, uint32 bucket)
+{
+	MeetKey    *keys = (MeetKey *) state->records;
+
+	for (uint32 pos = state->buckets[bucket]; pos; pos = state->links[pos - 1])
+	{
+		CHECK_FOR_INTERRUPTS();
+		if (keys[pos - 1].id == key)
+			return &keys[pos - 1];
+	}
+	return NULL;
+}
+
+/* Copy either the common key or the entire borrowed right path. */
 static bool
 meet_build(GgcMeetState *state)
 {
@@ -95,14 +134,16 @@ meet_build(GgcMeetState *state)
 	{
 		GgcFixedResult row;
 		int64	   *record;
+		int64		key;
 
 		CHECK_FOR_INTERRUPTS();
-		if (!GgcFixedNext(state->right, &row))
+		if (!(state->key_only ? GgcFixedNextMeetCandidate(state->right, &key) :
+			  GgcFixedNext(state->right, &row)))
 		{
 			state->right_done = true;
 			break;
 		}
-		if (row.hop_count != r)
+		if (!state->key_only && row.hop_count != r)
 			elog(ERROR, "unexpected right graph meet path length");
 
 		/* Grow only for actual bindings. The old links are already dead. */
@@ -111,11 +152,18 @@ meet_build(GgcMeetState *state)
 			Size		bytes;
 
 			state->allocated = Min(state->capacity, n ? 2 * n : 16);
-			bytes = state->allocated * GgcMeetRowBytes(state->right_hops);
+			bytes = state->allocated * state->row_bytes;
 			if (state->records)
 				state->records = repalloc(state->records, bytes);
 			else
 				state->records = MemoryContextAlloc(state->context, bytes);
+		}
+		if (state->key_only)
+		{
+			MeetKey    *keys = (MeetKey *) state->records;
+
+			keys[n++] = (MeetKey) {.id = key, .copies = 1};
+			continue;
 		}
 		record = state->records + n * state->stride;
 		record[0] = row.vertices[r];
@@ -136,10 +184,21 @@ meet_build(GgcMeetState *state)
 	MemSet(state->buckets, 0, n * sizeof(uint32));
 	for (uint32 i = n; i > 0; i--)
 	{
-		int64		key = state->records[(i - 1) * state->stride];
+		int64		key = state->key_only ? ((MeetKey *) state->records)[i - 1].id :
+			state->records[(i - 1) * state->stride];
 		uint32		bucket = murmurhash64((uint64) key) % n;
 
 		CHECK_FOR_INTERRUPTS();
+		if (state->key_only)
+		{
+			MeetKey    *prior = meet_find_key(state, key, bucket);
+
+			if (prior)
+			{
+				prior->copies++;
+				continue;
+			}
+		}
 		state->links[i - 1] = state->buckets[bucket];
 		state->buckets[bucket] = i;
 	}
@@ -152,12 +211,78 @@ meet_build(GgcMeetState *state)
 	return true;
 }
 
+/*
+ * Each left binding emits one row per matching right binding. There is no
+ * multiplication of potentially large path counts and no cross-batch cache.
+ * Prefix vertices and edge tuples on both sides have already passed MVCC.
+ */
+bool
+GgcMeetNextKey(GgcMeetState *state, int64 *key)
+{
+	Assert(state->key_only);
+	/* The right arm has the same estate, snapshot and execution identity. */
+	GgcFixedCheckMeetScope(state->left);
+	while (!state->finished && !state->pending)
+	{
+		MeetKey    *entry;
+		int64		id;
+
+		CHECK_FOR_INTERRUPTS();
+		if (!state->count && !meet_build(state))
+			break;
+		if (!GgcFixedNextMeetCandidate(state->left, &id))
+		{
+			if (!state->left_seen || state->right_done)
+				break;
+			state->count = 0;
+			continue;
+		}
+		state->left_seen = true;
+		entry = meet_find_key(state, id, murmurhash64((uint64) id) % state->count);
+		if (!entry)
+			continue;
+		if (!entry->checked)
+		{
+			entry->visible = GgcFixedMeetVisible(state->left, id);
+			entry->checked = true;
+			state->vertex_checks++;
+		}
+		if (entry->visible)
+		{
+			state->current_key = id;
+			state->pending = entry->copies;
+		}
+	}
+	if (!state->pending)
+	{
+		state->finished = true;
+		return false;
+	}
+	state->pending--;
+	state->rows++;
+	*key = state->current_key;
+	return true;
+}
+
+bool
+GgcMeetKeyOnly(const GgcMeetState *state)
+{
+	return state->key_only;
+}
+
+uint64
+GgcMeetVertexChecks(const GgcMeetState *state)
+{
+	return state->vertex_checks;
+}
+
 bool
 GgcMeetNext(GgcMeetState *state, GgcFixedResult *result)
 {
 	uint32		l = state->left_hops;
 	uint32		r = state->right_hops;
 
+	Assert(!state->key_only);
 	while (!state->finished)
 	{
 		GgcFixedResult left;
@@ -209,7 +334,7 @@ GgcMeetNext(GgcMeetState *state, GgcFixedResult *result)
 void
 GgcMeetRescan(GgcMeetState *state)
 {
-	state->count = state->match = 0;
+	state->count = state->match = state->pending = 0;
 	state->left_seen = state->right_done = state->finished = false;
 	GgcFixedRescan(state->left);
 	GgcFixedRescan(state->right);

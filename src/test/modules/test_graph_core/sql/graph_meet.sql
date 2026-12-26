@@ -74,6 +74,12 @@ BEGIN
                      coalesce((node->>'Graph Rescans')::int,0)<1) THEN
    RAISE EXCEPTION 'graph was not rescanned: %',p;
  END IF;
+ IF label IN ('key batches','missing meet vertex') AND
+    (node->>'Graph Meet Key Only' IS DISTINCT FROM 'true' OR
+     (node->>'Graph Meet Vertex Checks')::int IS DISTINCT FROM
+     (node->>'Graph Meet Batches')::int) THEN
+   RAISE EXCEPTION 'expected one shared vertex check per batch on %: %',label,p;
+ END IF;
  IF label='out' AND distinct_got<>56 THEN
    RAISE EXCEPTION 'expected 56 distinct projected rows among 116 walks, got %',distinct_got;
  END IF;
@@ -189,6 +195,32 @@ BEGIN
 END $$;
 DEALLOCATE meet_batches;
 SET LOCAL work_mem='4MB';
+
+-- The two halves meet only at vertex 64. Double the parallel right
+-- edges so even compact key records must span more than one 64kB batch.
+SAVEPOINT test_meet_keys;
+INSERT INTO f SELECT id+100000,src,dst FROM f WHERE src=64;
+PREPARE meet_keys AS /*+ GraphRoute(btree) */
+ SELECT * FROM GRAPH_TABLE(multifan MATCH (a IS v WHERE a.id=1::bigint)
+  -[x IS e]->(b IS v)-[y IS e]->(c IS v)-[z IS e]->(d IS v)
+  -[r IS f]->(h IS v)-[s IS f]->(i IS v)-[t IS f]->(j IS v WHERE j.id=67::bigint)
+  COLUMNS(d.id AS middle)) gt;
+DO $$
+DECLARE plan jsonb;
+BEGIN
+ EXECUTE 'EXPLAIN (FORMAT JSON) EXECUTE meet_keys' INTO plan;
+ PERFORM set_config('work_mem','64kB',true);
+ PERFORM pg_temp.meet_check('key batches','EXECUTE meet_keys',
+  'SELECT 64::bigint AS middle FROM generate_series(1,3456)',3456,true,false,2);
+ -- Both halves still contain this edge key, but a missing vertex must
+ -- eliminate every walk, even when reusing the same prepared statement.
+ DELETE FROM v WHERE id=64;
+ PERFORM pg_temp.meet_check('missing meet vertex','EXECUTE meet_keys',
+  'SELECT 64::bigint AS middle WHERE false',0,true,false,2);
+END $$;
+DEALLOCATE meet_keys;
+ROLLBACK TO test_meet_keys;
+RELEASE test_meet_keys;
 
 -- A large memory budget alone cannot justify skipping ordinary joins.
 -- Each side has too many estimated edge visits. Only plan this pattern.

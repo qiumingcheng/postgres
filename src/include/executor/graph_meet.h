@@ -28,8 +28,21 @@ GgcMeetRowBytes(uint32 right_hops)
  */
 extern GgcMeetState *GgcMeetBegin(GgcFixedState *left, GgcFixedState *right,
 								  uint32 left_hops, uint32 right_hops,
-								  Size hash_budget);
+								  Size hash_budget, bool key_only);
 extern bool GgcMeetNext(GgcMeetState *state, GgcFixedResult *result);
+extern bool GgcMeetKeyOnly(const GgcMeetState *state);
+extern bool GgcMeetNextKey(GgcMeetState *state, int64 *key);
+extern uint64 GgcMeetVertexChecks(const GgcMeetState *state);
+
+/*
+ * Private contract between fixed expansion and the meet executor. A candidate
+ * is an edge endpoint, NOT a visible vertex. Only a verified match can escape.
+ */
+extern void GgcFixedCheckMeetScope(const GgcFixedState *state);
+extern bool GgcFixedCanDeferMeet(GgcFixedState *left, GgcFixedState *right);
+extern bool GgcFixedNextMeetCandidate(GgcFixedState *state, int64 *key);
+extern bool GgcFixedMeetVisible(GgcFixedState *state, int64 key);
+
 extern void GgcMeetRescan(GgcMeetState *state);
 extern void GgcMeetEnd(GgcMeetState *state);
 

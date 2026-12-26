@@ -61,6 +61,7 @@ typedef struct PgqFixedScanState
 	GgcFixedState *fixed;
 	GgcFixedState *right;
 	GgcMeetState *meet;
+	bool		meet_key_only;
 	uint32		stage_count;
 	int			pause_ms;
 	bool		join_mode;
@@ -612,7 +613,12 @@ pgq_begin_fixed(CustomScanState *node, EState *estate, int eflags)
 		options.anchor_attnum = decoded->join.meet_attnum;
 		state->right = GgcFixedBegin(node->ss.ps.righttree, estate, reverse, nright, &options);
 		state->meet = GgcMeetBegin(state->fixed, state->right, split, nright,
-								   mul_size((Size) work_mem, 1024));
+								   mul_size((Size) work_mem, 1024),
+								   decoded->output_count == 1 &&
+								   decoded->outputs[0].kind == GGC_PGQ_OUTPUT_VERTEX &&
+								   decoded->outputs[0].position == (int) split &&
+								   !node->ss.ps.qual);
+		state->meet_key_only = GgcMeetKeyOnly(state->meet);
 		return;
 	}
 	state->fixed = GgcFixedBegin(node->ss.ps.lefttree, estate, stages,
@@ -775,6 +781,8 @@ next_binding:
 		INSTR_TIME_SET_CURRENT_FAST(started);
 	if (state->endpoint_set)
 		found = GgcFixedNextEndpoint(state->fixed, &endpoint_anchor, &endpoint);
+	else if (state->meet_key_only)
+		found = GgcMeetNextKey(state->meet, &endpoint);
 	else if (state->meet)
 		found = GgcMeetNext(state->meet, &result);
 	else
@@ -787,8 +795,10 @@ next_binding:
 	}
 	if (!found)
 		return NULL;
-	if (state->endpoint_set)
+	if (state->endpoint_set || state->meet_key_only)
 	{
+		if (state->timing)
+			INSTR_TIME_SET_CURRENT_FAST(started);
 		ResetExprContext(econtext);
 		ExecClearTuple(slot);
 		slot->tts_values[0] = GgcIntegerKeyResult(endpoint,
@@ -796,7 +806,7 @@ next_binding:
 		slot->tts_isnull[0] = false;
 		ExecStoreVirtualTuple(slot);
 		econtext->ecxt_scantuple = slot;
-		return node->ss.ps.ps_ProjInfo ? ExecProject(node->ss.ps.ps_ProjInfo) : slot;
+		goto project_result;
 	}
 	if (state->array_fused)
 	{
@@ -827,15 +837,7 @@ next_binding:
 			}
 			goto next_binding;
 		}
-		if (node->ss.ps.ps_ProjInfo)
-			slot = ExecProject(node->ss.ps.ps_ProjInfo);
-		if (state->timing)
-		{
-			INSTR_TIME_SET_CURRENT_FAST(finished);
-			INSTR_TIME_SUBTRACT(finished, started);
-			state->result_build_us += INSTR_TIME_GET_MILLISEC(finished) * 1000.0;
-		}
-		return slot;
+		goto project_result;
 	}
 	ExecClearTuple(slot);
 	memcpy(ARR_DATA_PTR(state->array_vertices), result.vertices,
@@ -854,6 +856,8 @@ next_binding:
 	ExecStoreVirtualTuple(slot);
 	econtext->ecxt_scantuple = slot;
 	MemoryContextSwitchTo(old);
+
+project_result:
 	if (node->ss.ps.ps_ProjInfo)
 		slot = ExecProject(node->ss.ps.ps_ProjInfo);
 	if (state->timing)
@@ -951,6 +955,13 @@ pgq_explain_fixed(CustomScanState *node, List *ancestors, ExplainState *es)
 		if (state->meet)
 		{
 			ExplainPropertyInteger("Graph Meet Position", NULL, meta->meet_position, es);
+			if (state->meet_key_only)
+			{
+				ExplainPropertyBool("Graph Meet Key Only", true, es);
+				if (es->analyze)
+					ExplainPropertyUInteger("Graph Meet Vertex Checks", NULL,
+											GgcMeetVertexChecks(state->meet), es);
+			}
 			ExplainPropertyInteger("Graph Right Anchor Position", NULL, state->stage_count, es);
 			if (es->analyze)
 			{

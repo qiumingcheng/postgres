@@ -21,6 +21,7 @@
 #include "catalog/pg_am_d.h"
 #include "executor/executor.h"
 #include "executor/graph_fixed.h"
+#include "executor/graph_meet.h"
 #include "executor/graph_access.h"
 #include "executor/graph_visible_adj.h"
 #include "executor/graph_index_capabilities.h"
@@ -3881,17 +3882,23 @@ GgcFixedNextEndpoint(GgcFixedState *state, int64 *anchor, int64 *endpoint)
 	return found;
 }
 
-static void
-validate_execution_scope(GgcFixedState *state)
+static bool
+execution_scope_matches(const GgcFixedState *state)
 {
 	Oid			role;
 	int			security_context;
 
 	GetUserIdAndSecContext(&role, &security_context);
-	if (state->estate->es_snapshot != state->startup_snapshot ||
-		GetCurrentCommandId(false) != state->startup_command_id ||
-		role != state->startup_role ||
-		security_context != state->startup_security_context)
+	return state->estate->es_snapshot == state->startup_snapshot &&
+		GetCurrentCommandId(false) == state->startup_command_id &&
+		role == state->startup_role &&
+		security_context == state->startup_security_context;
+}
+
+static void
+validate_execution_scope(GgcFixedState *state)
+{
+	if (!execution_scope_matches(state))
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 				 errmsg("fixed graph execution scope changed during rescan")));
@@ -4141,15 +4148,69 @@ materialize_output_prefix(GgcFixedState *state,
 	state->output_parent = binding;
 }
 
+/*
+ * The two terminal stages must describe the same vertex lookup in one query.
+ * Keep finite traversal budgets on the normal path: an unmatched edge may
+ * refer to a missing vertex, and deferral would change the charged row count.
+ */
+static bool
+meet_candidate_eligible(const GgcFixedState *state)
+{
+	const GgcOwnedFixedStage *last = &state->stages[state->stage_count - 1];
+
+	return last->vertex_owner && !state->has_local_filters &&
+		!state->binding_filters && !state->input_positions &&
+		!state->reverse_stages && !state->factor_arena && !state->array_output &&
+		last->plan.payload_attnum == InvalidAttrNumber &&
+		state->options.max_expanded_edges == PG_UINT64_MAX &&
+		state->options.max_path_bindings == PG_UINT64_MAX;
+}
+
 bool
-GgcFixedNext(GgcFixedState *state, GgcFixedResult *result)
+GgcFixedCanDeferMeet(GgcFixedState *left, GgcFixedState *right)
+{
+	const GgcFixedStagePlan *a = &left->stages[left->stage_count - 1].plan;
+	const GgcFixedStagePlan *b = &right->stages[right->stage_count - 1].plan;
+
+	return meet_candidate_eligible(left) && meet_candidate_eligible(right) &&
+		left->estate == right->estate && IsMVCCSnapshot(left->startup_snapshot) &&
+		left->startup_snapshot == right->startup_snapshot &&
+		left->startup_command_id == right->startup_command_id &&
+		left->startup_role == right->startup_role &&
+		left->startup_security_context == right->startup_security_context &&
+		a->vertex_relid == b->vertex_relid &&
+		a->vertex_index_relid == b->vertex_index_relid &&
+		a->vertex_key_attnum == b->vertex_key_attnum;
+}
+
+/* One check per emitted row, including repeats that need no provider call. */
+void
+GgcFixedCheckMeetScope(const GgcFixedState *state)
+{
+	if (!execution_scope_matches(state) || state->startup_snapshot->regd_count == 0 ||
+		state->startup_snapshot->curcid != state->startup_command_id)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("fixed graph execution scope changed during key lookup")));
+}
+
+bool
+GgcFixedMeetVisible(GgcFixedState *state, int64 key)
+{
+	Assert(meet_candidate_eligible(state));
+	return vertex_visible(state, state->stage_count - 1, Int64GetDatum(key));
+}
+
+static bool
+fixed_next(GgcFixedState *state, GgcFixedResult *result, int64 *meet_key)
 {
 	bool		found = false;
 	volatile bool in_batch_next = false;
 	uint32		stage_index;
 	MemoryContext caller = CurrentMemoryContext;
 
-	if (!state || !result || state->failed || state->endpoint_set)
+	if (!state || (!result && !meet_key) || state->failed || state->endpoint_set ||
+		(meet_key && !meet_candidate_eligible(state)))
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 					 errmsg("invalid fixed graph execution state")));
@@ -4217,7 +4278,7 @@ GgcFixedNext(GgcFixedState *state, GgcFixedResult *result)
 			if (stage->filter.edge &&
 				!stage->filter.edge(stage->filter.edge_arg, row->tuple_view))
 				continue;
-			if (!vertex_visible(state, stage_index, row->tuple_view->candidate.opposite_key))
+			if (!meet_key && !vertex_visible(state, stage_index, row->tuple_view->candidate.opposite_key))
 				continue;
 			if (state->binding_filters && !binding_filter_accepts(state, stage_index,
 					state->frontier.items[state->output_pos + row->parent_id - 1],
@@ -4237,23 +4298,28 @@ GgcFixedNext(GgcFixedState *state, GgcFixedResult *result)
 			if (isnull)
 				ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
 								errmsg("visible graph edge has a null identity")));
-			materialize_output_prefix(state,
-				state->frontier.items[state->output_pos + row->parent_id - 1]);
-			state->output_vertices[stage_index + 1] =
-				DatumGetInt64(row->tuple_view->candidate.opposite_key);
-			state->output_edges[stage_index] = GgcIntegerKeyValue(identity, stage->identity_type);
-			state->output_payload_nulls[stage_index] = true;
-			state->output_payloads[stage_index] = (Datum) 0;
-			if (stage->plan.payload_attnum != InvalidAttrNumber)
-				state->output_payloads[stage_index] = GgcBatchTupleViewGetAttr(row->tuple_view,
-					stage->plan.payload_attnum, &state->output_payload_nulls[stage_index]);
-			result->binding_ordinal = allocate_binding_ordinal(state);
-			result->prefix_ordinal = row->parent_ordinal;
-			result->hop_count = state->stage_count;
-			result->vertices = state->output_vertices;
-			result->edges = state->output_edges;
-			result->payloads = state->output_payloads;
-			result->payload_nulls = state->output_payload_nulls;
+			if (meet_key)
+				*meet_key = DatumGetInt64(row->tuple_view->candidate.opposite_key);
+			else
+			{
+				materialize_output_prefix(state,
+					state->frontier.items[state->output_pos + row->parent_id - 1]);
+				state->output_vertices[stage_index + 1] =
+					DatumGetInt64(row->tuple_view->candidate.opposite_key);
+				state->output_edges[stage_index] = GgcIntegerKeyValue(identity, stage->identity_type);
+				state->output_payload_nulls[stage_index] = true;
+				state->output_payloads[stage_index] = (Datum) 0;
+				if (stage->plan.payload_attnum != InvalidAttrNumber)
+					state->output_payloads[stage_index] = GgcBatchTupleViewGetAttr(row->tuple_view,
+						stage->plan.payload_attnum, &state->output_payload_nulls[stage_index]);
+				result->binding_ordinal = allocate_binding_ordinal(state);
+				result->prefix_ordinal = row->parent_ordinal;
+				result->hop_count = state->stage_count;
+				result->vertices = state->output_vertices;
+				result->edges = state->output_edges;
+				result->payloads = state->output_payloads;
+				result->payload_nulls = state->output_payload_nulls;
+			}
 			state->budget_expanded_edges++;
 			state->budget_created_bindings++;
 			state->instrumentation.expanded_edges++;
@@ -4298,6 +4364,18 @@ GgcFixedNext(GgcFixedState *state, GgcFixedResult *result)
 	if (found && state->array_output)
 		fixed_array_store(state, result);
 	return found;
+}
+
+bool
+GgcFixedNext(GgcFixedState *state, GgcFixedResult *result)
+{
+	return fixed_next(state, result, NULL);
+}
+
+bool
+GgcFixedNextMeetCandidate(GgcFixedState *state, int64 *key)
+{
+	return fixed_next(state, NULL, key);
 }
 
 void
