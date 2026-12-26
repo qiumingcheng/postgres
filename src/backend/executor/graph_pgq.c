@@ -2437,7 +2437,8 @@ static void
 test_pgq_add_path(PlannerInfo *root, RelOptInfo *joinrel,
 					   RelOptInfo *outerrel, RelOptInfo *innerrel,
 					   JoinType jointype, JoinPathExtraData *extra,
-					   GgcFixedProgram *program, int anchor_position)
+					   GgcFixedProgram *program, int anchor_position,
+					   bool endpoint_only)
 {
 	int		   *stage_rtis;
 	int		   *vertex_rtis;
@@ -2566,6 +2567,8 @@ test_pgq_add_path(PlannerInfo *root, RelOptInfo *joinrel,
 			GgcVariable *edge = pgq_rti_variable(program, stage_rtis[i]);
 			GgcVariable *vertex = pgq_rti_variable(program, vertex_rtis[i + 1]);
 
+			if (endpoint_only && input_positions[i] != (int) i)
+				return;
 			if (edge->element_oid != first_edge->element_oid ||
 				vertex->element_oid != first_vertex->element_oid ||
 				directions[i] != directions[0])
@@ -2581,6 +2584,12 @@ test_pgq_add_path(PlannerInfo *root, RelOptInfo *joinrel,
 					break;
 				}
 	}
+	/* Direct AUTO search may skip the ordinary join tournament only for a
+	 * homogeneous chain with a proven single constant anchor and no other
+	 * predicates.  In particular, never turn a failed set proof into a bag. */
+	if (endpoint_only && (!request.estimate.endpoint_sets ||
+		!request.has_anchor_key || list_length(request_rel->baserestrictinfo) != 1))
+		return;
 	pgq_fallback_estimates(root, stage_rtis, vertex_rtis, input_positions,
 		directions, &request.estimate);
 	pgq_stage_qual_estimates(root, program, stage_rtis, vertex_rtis,
@@ -2590,6 +2599,34 @@ test_pgq_add_path(PlannerInfo *root, RelOptInfo *joinrel,
 	{
 		cbo_diagnostic.reject_reason = result.reject_reason;
 		return;
+	}
+	/* Do not skip competing plans if even the estimated adjacent frontiers
+	 * would exceed work_mem. Runtime admission still enforces the hard cap. */
+	if (endpoint_only)
+	{
+		double		previous = 1;
+
+		for (uint32 i = 0; i < result.cost.stage_count; i++)
+		{
+			double		current = result.cost.stages[i].next_endpoints;
+
+			if (!GgcFixedEndpointEstimateFits(previous + current))
+				return;
+			previous = current;
+		}
+	}
+	/* Short chains keep the normal cost tournament unless the estimated
+	 * number of walks already exceeds the entire destination relation.
+	 * This is a search heuristic, never a proof of actual duplication.
+	 * Retain calibrated short-chain comparisons when available. */
+	if (endpoint_only && cbo_config.stage_count < PGQ_AUTO_LONG_CHAIN_HOPS)
+	{
+		double		vertices = root->simple_rel_array[vertex_rtis[cbo_config.stage_count]]->tuples;
+
+		if (vertices < 1 || joinrel->rows <= vertices ||
+			result.cost.logical_state == GGC_STATS_READY ||
+			result.cost.cost_profile.calibrated)
+			return;
 	}
 	native_btree_cost = pgq_btree_fallback_cost(root, stage_rtis, vertex_rtis,
 		input_positions, directions, local_quals, request.estimate.endpoint_sets,
@@ -2627,7 +2664,7 @@ test_pgq_add_path(PlannerInfo *root, RelOptInfo *joinrel,
 		metadata = lappend(metadata, makeInteger(anchor_position));
 		metadata = lappend(metadata, makeInteger(1)); /* tried candidates */
 		metadata = lappend(metadata, makeInteger(1)); /* candidate budget */
-		metadata = lappend(metadata, makeInteger(false)); /* soft budget reached */
+		metadata = lappend(metadata, makeInteger(endpoint_only)); /* search limited */
 		lthird(result.path->custom_private) = metadata;
 	}
 	pgq_cost_stage_properties(program, stage_rtis, vertex_rtis, residual,
@@ -2644,7 +2681,7 @@ test_pgq_add_path(PlannerInfo *root, RelOptInfo *joinrel,
 		result.path->path.total_cost += cost;
 	}
 	pgq_cost_fixed_startup(anchor_path, request.estimate.endpoint_sets, &result);
-	if (route_auto_active && request.estimate.endpoint_sets &&
+	if (route_auto_active && !endpoint_only && request.estimate.endpoint_sets &&
 		pgq_single_anchor(root, anchor_path->parent))
 	{
 		RouteRegionConfig *region = route_region(root);
@@ -2692,6 +2729,10 @@ test_pgq_set_join_pathlist(PlannerInfo *root, RelOptInfo *joinrel,
 		TestCboConfig saved_cbo = cbo_config;
 		bool saved_candidate = route_candidate_mode;
 
+		/* GEQO trial tours release their joinrels after each evaluation.
+		 * Keep the AUTO candidate only for the final, planner-owned tour. */
+		if (route_auto_active && CurrentMemoryContext != root->planner_cxt)
+			return;
 		if (!root->parse->graph_program || root->parse->graph_program_disabled ||
 			jointype != JOIN_INNER || bms_num_members(joinrel->relids) !=
 			list_length(root->parse->graph_program->variables))
@@ -2711,7 +2752,7 @@ test_pgq_set_join_pathlist(PlannerInfo *root, RelOptInfo *joinrel,
 			{
 				cbo_config = region->config;
 				test_pgq_add_path(root, joinrel, outerrel, innerrel, jointype, extra,
-					root->parse->graph_program, -1);
+					root->parse->graph_program, -1, false);
 			}
 		}
 		PG_FINALLY();
@@ -2723,13 +2764,13 @@ test_pgq_set_join_pathlist(PlannerInfo *root, RelOptInfo *joinrel,
 	}
 	else
 		test_pgq_add_path(root, joinrel, outerrel, innerrel, jointype, extra,
-			root->parse->graph_program, -1);
+			root->parse->graph_program, -1, false);
 }
 
 /*
- * Statement-scoped forced graph search.  Common base-relation setup still
- * checks permissions and chooses the anchor access path; there is no DP/GEQO
- * enumeration or executable relational join Plan for this region.  The typed
+ * Statement-scoped graph search.  Common base-relation setup still checks
+ * permissions and chooses the anchor access path.  An admitted graph region
+ * needs no DP/GEQO enumeration or executable relational join Plan.  The typed
  * route uses temporary NestPaths only for native clause ownership and costing.
  * Build only a linear metadata spine using the core relation builder so that
  * targetlists, ECs and qual ownership retain the normal planner contracts.
@@ -2743,23 +2784,43 @@ route_graph_join_search(PlannerInfo *root, int levels_needed, List *initial_rels
 	RelOptInfo *graphrel = NULL;
 	SpecialJoinInfo *sjinfo = NULL;
 	JoinPathExtraData extra = {0};
+	RouteRegionConfig *automatic = NULL;
 
 	/* Recursive planner calls without the hint retain standard behavior.
 	 * The installed hook is restored even on ERROR by route_planner. */
-	if ((route_active != ROUTE_BTREE && route_active != ROUTE_ADJ) ||
-		(route_active == ROUTE_BTREE &&
-		 !program && !root->parse->graph_program_disabled))
+	if (route_auto_active)
 	{
-		if (enable_geqo && levels_needed >= geqo_threshold)
-			return geqo(root, levels_needed, initial_rels);
-		return standard_join_search(root, levels_needed, initial_rels);
+		/* Never reuse a partial search.  Empty joinrel bookkeeping lets
+		 * us discard a rejected metadata spine without disturbing DP or
+		 * GEQO (which also builds temporary sets of joinrels). */
+		if (!program || root->parse->graph_program_disabled ||
+			root->parent_root || root->parse->hasRowSecurity ||
+			root->hasPseudoConstantQuals || root->tuple_fraction > 0 ||
+			root->join_rel_list || root->join_rel_hash || root->join_rel_level ||
+			program->native_access || enable_graph_age_adjacency ||
+			list_length(program->hops) < PGQ_AUTO_CHAIN_MIN_HOPS ||
+			levels_needed != 2 * list_length(program->hops) + 1 ||
+			list_length(root->parse->distinctClause) != 1 ||
+			list_length(root->processed_tlist) != 1)
+			goto ordinary_search;
+		automatic = route_region(root);
+		if (!automatic->eligible || automatic->considered || automatic->distinct_path)
+			goto ordinary_search;
 	}
+	else if ((route_active != ROUTE_BTREE && route_active != ROUTE_ADJ) ||
+			 (route_active == ROUTE_BTREE &&
+			  !program && !root->parse->graph_program_disabled))
+		goto ordinary_search;
 	if (!program || root->parse->graph_program_disabled ||
 		(route_active != ROUTE_BTREE && root->parse->hasRowSecurity) || root->join_info_list != NIL ||
 		root->placeholder_list != NIL ||
 		levels_needed != list_length(program->variables) ||
 		list_length(initial_rels) != levels_needed || levels_needed < 2)
+	{
+		if (automatic)
+			goto ordinary_search;
 		route_error("The independent graph route requires one complete inner graph region.");
+	}
 
 	foreach_ptr(RelOptInfo, rel, initial_rels)
 	{
@@ -2767,14 +2828,26 @@ route_graph_join_search(PlannerInfo *root, int levels_needed, List *initial_rels
 			bms_num_members(rel->relids) != 1 ||
 			!bms_is_empty(rel->lateral_relids) ||
 			bms_overlap(all_relids, rel->relids))
+		{
+			if (automatic)
+				goto ordinary_search;
 			route_error("Parameterized or prejoined graph inputs are not supported.");
+		}
+		if (automatic && IS_DUMMY_REL(rel))
+			goto ordinary_search;
 		all_relids = bms_add_members(all_relids, rel->relids);
 	}
 	if (!bms_equal(all_relids, root->all_baserels))
+	{
+		if (automatic)
+			goto ordinary_search;
 		route_error("The independent graph route cannot split a graph across join searches.");
+	}
 	if (route_active == ROUTE_BTREE &&
 		(program->native_access || root->parse->hasRowSecurity))
 		return pgq_native_join_search(root, program, false);
+	if (automatic && !route_configure(program, &automatic->config))
+		goto ordinary_search;
 
 	foreach_ptr(RelOptInfo, rel, initial_rels)
 	{
@@ -2800,7 +2873,29 @@ route_graph_join_search(PlannerInfo *root, int levels_needed, List *initial_rels
 	/* Reuse the exact same security/key/qual/output admission and costs.
 	 * NULL physical children are safe only for these nonparameterized inputs;
 	 * GgcCreateGraphPath obtains the sole executable child from the anchor. */
-	test_pgq_set_join_pathlist(root, graphrel, NULL, NULL, JOIN_INNER, &extra);
+	if (automatic)
+	{
+		TestCboConfig saved_cbo = cbo_config;
+
+		/* Only the original stage order can own the endpoint-set proof.
+		 * Missing indexes, unsupported quals or a failed cost estimate must
+		 * still leave ordinary search free to consider other graph orders. */
+		cbo_config = automatic->config;
+		test_pgq_add_path(root, graphrel, NULL, NULL, JOIN_INNER, &extra,
+						  program, 0, true);
+		cbo_config = saved_cbo;
+		/* No competitor can discard this path. Keep its actual identity so
+		 * graph_upper_paths can remove a redundant Sort/Unique pair. */
+		if (graphrel->pathlist == NIL)
+		{
+			root->join_rel_list = NIL;
+			root->join_rel_hash = NULL;
+			goto ordinary_search;
+		}
+		automatic->considered = true;
+	}
+	else
+		test_pgq_set_join_pathlist(root, graphrel, NULL, NULL, JOIN_INNER, &extra);
 	if (graphrel->pathlist == NIL && route_active == ROUTE_BTREE)
 		return pgq_native_join_search(root, program, false);
 	if (graphrel->pathlist == NIL)
@@ -2829,6 +2924,11 @@ route_graph_join_search(PlannerInfo *root, int levels_needed, List *initial_rels
 	graphrel->consider_parallel = false;
 	set_cheapest(graphrel);
 	return graphrel;
+
+ordinary_search:
+	if (enable_geqo && levels_needed >= geqo_threshold)
+		return geqo(root, levels_needed, initial_rels);
+	return standard_join_search(root, levels_needed, initial_rels);
 }
 
 static void

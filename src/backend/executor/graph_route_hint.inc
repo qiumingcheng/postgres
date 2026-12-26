@@ -12,6 +12,10 @@
 #include "utils/guc.h"
 
 enum { ROUTE_AUTO, ROUTE_RELATIONAL, ROUTE_BTREE, ROUTE_ADJ };
+/* Three or four hops merit a shortcut only under high fan-out. Five
+ * already expose eleven baserels to ordinary join search. */
+#define PGQ_AUTO_CHAIN_MIN_HOPS 3
+#define PGQ_AUTO_LONG_CHAIN_HOPS 5
 static int route_active;
 static Oid route_index;
 static Oid route_adj_am;
@@ -641,6 +645,16 @@ route_planner(Query *parse, const char *source, int options,
 			route_adj_am = get_am_oid("graph_adj", true);
 			test_config.enabled = false;
 			cbo_config.enabled = false;
+			/* A single graph chain may admit a direct endpoint-set plan.  The
+			 * proof needs the pulled-up query and the real baserels, so defer
+			 * it until join search.  Do not displace other join plugins. */
+			if (route_auto_active && search.count == 1 && !search.unsupported &&
+				list_length(search.program->hops) >= PGQ_AUTO_CHAIN_MIN_HOPS &&
+				parse->distinctClause && !enable_graph_age_adjacency &&
+				!saved_join_search && !saved_bindings && !joinrel_setup_hook &&
+				!previous_set_join_pathlist_hook &&
+				set_join_pathlist_hook == test_fixed_set_join_pathlist)
+				join_search_hook = route_graph_join_search;
 			/* A route selects an execution family, not a join algorithm.
 			 * The relational route excludes graph paths/indexes, but leaves
 			 * join methods, GEQO, Memoize and all other caller settings alone. */

@@ -1324,6 +1324,8 @@ extern BTStack _bt_search(Relation rel, Relation heaprel, BTScanInsert key,
 						  Buffer *bufP, int access, bool returnstack);
 extern void btgraphseekhint(IndexScanDesc scan);
 extern void btgraphbatchopts(IndexScanDesc scan, bool routes, bool int8cmp);
+extern int	btgraphnextblock(IndexScanDesc scan, BlockNumber heapblk,
+							 IndexTuple *items, int capacity);
 extern OffsetNumber _bt_binsrch_insert(Relation rel, BTInsertState insertstate);
 extern int32 _bt_compare(Relation rel, BTScanInsert key, Page page, OffsetNumber offnum);
 extern bool _bt_first(IndexScanDesc scan, ScanDirection dir);

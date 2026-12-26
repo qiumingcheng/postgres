@@ -1058,8 +1058,21 @@ pgq_explain_fixed(CustomScanState *node, List *ancestors, ExplainState *es)
 	if (es->analyze && state->fixed)
 	{
 		GgcFixedInstrumentation instrumentation;
+		uint64		deltas;
+		uint64		skips;
 
 		GgcFixedGetInstrumentation(state->fixed, &instrumentation);
+		GgcFixedGetEndpointReuse(state->fixed, &deltas, &skips);
+		if (GgcFixedGetVertexMaskScans(state->fixed))
+			ExplainPropertyInteger("Graph Vertex Bitmap Scans", NULL,
+				GgcFixedGetVertexMaskScans(state->fixed), es);
+		if (GgcFixedGetBatchedEdges(state->fixed))
+			ExplainPropertyInteger("Graph Same-Block Extra Edges", NULL,
+				GgcFixedGetBatchedEdges(state->fixed), es);
+		if (deltas)
+			ExplainPropertyInteger("Graph Delta Expansions", NULL, deltas, es);
+		if (skips)
+			ExplainPropertyInteger("Graph Fixed Point Skipped Hops", NULL, skips, es);
 		ExplainPropertyInteger("Graph Startup Revalidations", NULL,
 			instrumentation.startup_revalidations, es);
 		if (GgcFixedGetStartupMetadataReuses(state->fixed) > 0)
@@ -1133,7 +1146,7 @@ pgq_explain_fixed(CustomScanState *node, List *ancestors, ExplainState *es)
 
 				ExplainPropertyText(timing_label, timing_value, es);
 			}
-			if (stage->vertex_probes)
+			if (stage->vertex_probes || stage->vertex_index_only || stage->vertex_heap_fetches)
 			{
 				char *vertex_label = psprintf("Stage %u Vertex Visibility", i + 1);
 				char *vertex_value = psprintf("probes=%llu rejected=%llu index_only=%llu heap_fetches=%llu scan_starts=%llu",

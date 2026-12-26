@@ -73,11 +73,32 @@ struct GgcFactorNode
 	int64 endpoint;
 	GgcFactorNode *hash_next;
 	GgcFactorNode *next;
+};
+
+/* Only bag execution needs incoming arcs, multiplicity and ordinals. A
+ * distinct endpoint is just a key and two links (24 rather than 56 bytes
+ * on 64-bit builds). The common prefix keeps the batch reader shared. */
+typedef struct GgcWeightedNode
+{
+	GgcFactorNode node;
 	GgcFactorArc *incoming;
 	GgcFactorArc *last;
 	uint64 paths;
 	uint64 base_ordinal;
-};
+} GgcWeightedNode;
+
+static inline GgcWeightedNode *
+weighted_node(GgcFactorNode *node)
+{
+	return (GgcWeightedNode *) node;
+}
+
+static inline Size
+factor_node_size(bool endpoint_set)
+{
+	return endpoint_set ? MAXALIGN(sizeof(GgcFactorNode)) :
+		MAXALIGN(sizeof(GgcWeightedNode));
+}
 
 typedef struct GgcFactorLayer
 {
@@ -86,7 +107,7 @@ typedef struct GgcFactorLayer
 	uint32 nodes;
 	/* Endpoint sets need no hash index while insertion order is increasing.
 	 * On the first interior lookup or unordered insertion, index all existing
-	 * nodes.  Their addresses and the traversal list never change. */
+	 * nodes.  Node addresses remain stable even when a delta is moved forward. */
 	MemoryContext context;
 	char *node_next;
 	uint32 nodes_available;
@@ -292,6 +313,10 @@ struct GgcFixedState
 	int			startup_security_context;
 	ResourceOwner startup_resource_owner;
 	uint64		startup_metadata_reuses;
+	uint64		delta_expansions;
+	uint64		fixed_point_skips;
+	uint64		batched_edges;
+	uint64		vertex_mask_scans;
 	bool		timing;
 	bool		anchor_exhausted;
 	bool		finished;
@@ -1489,7 +1514,7 @@ start_direct_reader(GgcFixedState *state, uint32 stage, GgcFactorNode *parent,
 	direct->parent = parent;
 	node = parent;
 	for (uint32 i = 0; i < count; i++, node = node->next)
-		inputs += node->paths;
+		inputs += state->endpoint_set ? 1 : weighted_node(node)->paths;
 	direct->parent_end = node;
 	direct->cover_eligible = state->endpoint_set && state->edge_index_only &&
 		state->stages[stage].cover_index[0] && state->stages[stage].cover_index[1];
@@ -1739,6 +1764,29 @@ next_heap_stream_row(GgcFixedState *state, GgcFactorRow *row)
 	return found;
 }
 
+/* The B-tree returns these keys in ascending order. A single heap
+ * block can cover several keys from the same array request. */
+static inline void
+match_array_parent(GgcFixedDirect *direct, IndexScanDesc scan, IndexTuple tuple)
+{
+	bool		isnull;
+	int64		key;
+
+	if (!tuple)
+		elog(ERROR, "multi-key graph lease returned no index tuple");
+	key = GgcIntegerKeyValue(index_getattr(tuple, 1, scan->xs_itupdesc, &isnull),
+							 scan->indexRelation->rd_opcintype[0]);
+	if (isnull)
+		elog(ERROR, "multi-key graph lease returned a null key");
+	while (direct->array_pos < direct->array_count &&
+		   direct->array_parents[direct->array_pos]->endpoint < key)
+		direct->array_pos++;
+	if (direct->array_pos == direct->array_count ||
+		direct->array_parents[direct->array_pos]->endpoint != key)
+		elog(ERROR, "multi-key graph lease returned an unexpected key");
+	direct->parent = direct->array_parents[direct->array_pos];
+}
+
 /* Return one borrowed slot, without allocating a candidate/restore group.
  * Prefix construction consumes all its rows inside one GgcFixedNext call,
  * so it may share a bounded lease across internal calls here. No external
@@ -1748,7 +1796,7 @@ next_heap_stream_row(GgcFixedState *state, GgcFactorRow *row)
 /* endpoints!=NULL consumes a bounded value chunk entirely inside one call.
  * Only builtin B-tree unordered endpoint sets opt in: copy bigint values,
  * never slots/heap pointers, and charge every visible candidate immediately.
- * AM memory is still checked after EVERY read, including invisible tuples;
+ * Check AM memory after every fetch, including allocation-free leaf runs;
  * only redundant pre-read checks and context/buffer-accounting transitions
  * are amortized. No security, visibility or resource check is skipped. */
 static uint32
@@ -1795,6 +1843,7 @@ read_direct_rows(GgcFixedState *state, GgcFactorRow *row,
 		uint32 consumed = 0;
 		bool eof = false;
 		bool new_lease = false;
+		bool identity_isnull = false;
 		Size bytes;
 
 		found = false;
@@ -1862,7 +1911,7 @@ read_direct_rows(GgcFixedState *state, GgcFactorRow *row,
 			}
 		}
 		scan = lease->scan;
-		if (direct->cover_eligible && !direct->cover_slot)
+		if (!endpoints && direct->cover_eligible && !direct->cover_slot)
 		{
 			MemoryContextSwitchTo(direct->context);
 			direct->cover_slot = MakeSingleTupleTableSlot(
@@ -1893,45 +1942,36 @@ read_direct_rows(GgcFixedState *state, GgcFactorRow *row,
 			TupleTableSlot *visible = direct->slot;
 
 			if (direct->multi_key)
-			{
-				int64 key;
-
-				if (!scan->xs_itup)
-					elog(ERROR, "multi-key graph lease returned no index tuple");
-				key = GgcIntegerKeyValue(index_getattr(scan->xs_itup, 1,
-					scan->xs_itupdesc, &isnull), scan->indexRelation->rd_opcintype[0]);
-				if (isnull)
-					elog(ERROR, "multi-key graph lease returned a null key");
-				while (direct->array_pos < direct->array_count &&
-					direct->array_parents[direct->array_pos]->endpoint < key)
-					direct->array_pos++;
-				if (direct->array_pos == direct->array_count ||
-					direct->array_parents[direct->array_pos]->endpoint != key)
-					elog(ERROR, "multi-key graph lease returned an unexpected key");
-				direct->parent = direct->array_parents[direct->array_pos];
-			}
+				match_array_parent(direct, scan, scan->xs_itup);
 			if (!ItemPointerIsValid(&root) || scan->xs_recheck)
 				elog(ERROR, "singleton factor reader requires an exact heap TID");
 			consumed = 1;
 			if (direct->cover_eligible && VM_ALL_VISIBLE(scan->heapRelation,
 					ItemPointerGetBlockNumber(&root), &direct->cover_vm))
 			{
-				AttrNumber wanted[2] = {
-					opposite_attnum, stage->plan.edge_identity_attnum};
-
 				if (!scan->xs_itup || !scan->xs_itupdesc)
 					elog(ERROR, "covering graph lease returned no index tuple");
-				visible = direct->cover_slot;
-				ExecClearTuple(visible);
-				memset(visible->tts_isnull, true,
-					visible->tts_tupleDescriptor->natts * sizeof(bool));
-				for (int i = 0; i < 2; i++)
-					visible->tts_values[wanted[i] - 1] = index_getattr(scan->xs_itup,
-						stage->cover_index[i], scan->xs_itupdesc,
-						&visible->tts_isnull[wanted[i] - 1]);
-				visible->tts_tid = root;
-				visible->tts_tableOid = RelationGetRelid(scan->heapRelation);
-				ExecStoreVirtualTuple(visible);
+				/* Chunks consume only an integer key and an identity NULL check.
+				 * Only scalar callers borrow the two-column virtual slot. */
+				if (endpoints)
+					visible = NULL;
+				else
+				{
+					AttrNumber wanted[2] = {
+						opposite_attnum, stage->plan.edge_identity_attnum};
+
+					visible = direct->cover_slot;
+					ExecClearTuple(visible);
+					memset(visible->tts_isnull, true,
+						visible->tts_tupleDescriptor->natts * sizeof(bool));
+					for (int i = 0; i < 2; i++)
+						visible->tts_values[wanted[i] - 1] = index_getattr(scan->xs_itup,
+							stage->cover_index[i], scan->xs_itupdesc,
+							&visible->tts_isnull[wanted[i] - 1]);
+					visible->tts_tid = root;
+					visible->tts_tableOid = RelationGetRelid(scan->heapRelation);
+					ExecStoreVirtualTuple(visible);
+				}
 				/* Index TID first, VM second, matching IndexOnlyNext. Updates
 				 * clear VM before publishing their index changes. SSI still
 				 * needs the heap-page predicate lock when no heap is read. */
@@ -1957,14 +1997,61 @@ read_direct_rows(GgcFixedState *state, GgcFactorRow *row,
 				elog(ERROR, "singleton factor reader requires one MVCC tuple per TID");
 			if (found)
 			{
-				opposite = slot_getattr(visible, opposite_attnum, &isnull);
+				if (visible)
+					opposite = slot_getattr(visible, opposite_attnum, &isnull);
+				else
+				{
+					Assert(endpoints && direct->cover_eligible);
+					opposite = index_getattr(scan->xs_itup, stage->cover_index[0],
+						scan->xs_itupdesc, &isnull);
+					if (IndexTupleHasNulls(scan->xs_itup))
+						(void) index_getattr(scan->xs_itup, stage->cover_index[1],
+							scan->xs_itupdesc, &identity_isnull);
+				}
 				if (isnull)
 					elog(ERROR, "visible graph edge has a null opposite endpoint");
 				*row = (GgcFactorRow) {.parent = direct->parent,
 					.opposite = GgcIntegerKeyValue(opposite, opposite_type), .slot = visible};
-				if (!ItemPointerEquals(&root, &visible->tts_tid))
+				if (visible && !ItemPointerEquals(&root, &visible->tts_tid))
 					stats->hot_redirects++;
-				stats->restored_bindings++;
+				if (endpoints && !visible && !identity_isnull)
+				{
+					IndexTuple	items[GGC_FIXED_VIEW_BATCH_SIZE];
+					int			room = Min(lease->capacity - direct->lease_consumed,
+										   max_values - delivered) - 1;
+					int			more;
+					uint64		left = Min(state->options.max_expanded_edges - state->budget_expanded_edges,
+										   state->options.max_path_bindings - state->budget_created_bindings);
+
+					room = left > 1 ? (int) Min((uint64) room, left - 1) : 0;
+					/* The first TID has passed VM and SSI checks. The additional
+					 * matches were copied under the very same index leaf pin
+					 * before observing that VM bit. No heap or AM allocation. */
+					Assert(room >= 0 && room < GGC_FIXED_VIEW_BATCH_SIZE);
+					more = btgraphnextblock(scan, ItemPointerGetBlockNumber(&root),
+											items, room);
+					for (int i = 0; i < more; i++)
+					{
+						match_array_parent(direct, scan, items[i]);
+						opposite = index_getattr(items[i], stage->cover_index[0],
+												scan->xs_itupdesc, &isnull);
+						if (isnull)
+							elog(ERROR, "visible graph edge has a null opposite endpoint");
+						if (IndexTupleHasNulls(items[i]))
+						{
+							(void) index_getattr(items[i], stage->cover_index[1],
+												scan->xs_itupdesc, &isnull);
+							if (isnull)
+								ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+												errmsg("visible graph edge has a null identity")));
+						}
+						endpoints[delivered + 1 + i] = GgcIntegerKeyValue(opposite, opposite_type);
+					}
+					consumed += more;
+					instr->edge_index_only += more;
+					state->batched_edges += more;
+				}
+				stats->restored_bindings += consumed;
 			}
 			else
 			{
@@ -1990,10 +2077,11 @@ read_direct_rows(GgcFixedState *state, GgcFactorRow *row,
 		if (consumed)
 		{
 			stats->candidate_batches++;
-			stats->candidates_received++;
-			stats->candidate_bytes += sizeof(GgcAdjItemV2);
-			stats->peak_candidate_count = Max(stats->peak_candidate_count, 1U);
-			stats->peak_candidate_bytes = Max(stats->peak_candidate_bytes, sizeof(GgcAdjItemV2));
+			stats->candidates_received += consumed;
+			stats->candidate_bytes += consumed * sizeof(GgcAdjItemV2);
+			stats->peak_candidate_count = Max(stats->peak_candidate_count, consumed);
+			stats->peak_candidate_bytes = Max(stats->peak_candidate_bytes,
+											   consumed * sizeof(GgcAdjItemV2));
 			stats->peak_inflight_pages = Max(stats->peak_inflight_pages, 1U);
 			/* Same public B-tree traversal + heap fetch conservative bound. */
 			stats->peak_pins = Max(stats->peak_pins, 4U);
@@ -2002,19 +2090,19 @@ read_direct_rows(GgcFixedState *state, GgcFactorRow *row,
 		{
 			if (endpoints)
 			{
-				bool isnull;
-
-				factor_charge(state, 1);
-				(void) slot_getattr(row->slot,
-					stage->plan.edge_identity_attnum, &isnull);
-				if (isnull)
+				factor_charge(state, consumed);
+				if (row->slot)
+					(void) slot_getattr(row->slot,
+						stage->plan.edge_identity_attnum, &identity_isnull);
+				if (identity_isnull)
 					ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
 									errmsg("visible graph edge has a null identity")));
 				endpoints[delivered] = row->opposite;
-				ExecClearTuple(row->slot);
-				instr->chunk_rows++;
+				if (row->slot)
+					ExecClearTuple(row->slot);
+				instr->chunk_rows += consumed;
 			}
-			delivered++;
+			delivered += consumed;
 		}
 	}
 	/* A chunk exposes only copied keys, never an outstanding lease. */
@@ -2464,7 +2552,7 @@ factor_node(GgcFixedState *state, GgcFactorLayer *layer, int64 endpoint)
 {
 	uint32 bucket;
 	GgcFactorNode *node;
-	Size entrysize = MAXALIGN(MAXALIGN(sizeof(*node)) +
+	Size entrysize = MAXALIGN(factor_node_size(state->endpoint_set) +
 		(state->factor_handles ? sizeof(GgcEndpointHandleV2) : 0));
 
 	if (state->endpoint_set)
@@ -2593,7 +2681,7 @@ static GgcEndpointHandleV2 *
 factor_node_handle(GgcFixedState *state, GgcFactorNode *node)
 {
 	return state->factor_handles ?
-		(GgcEndpointHandleV2 *) ((char *) node + MAXALIGN(sizeof(*node))) : NULL;
+		(GgcEndpointHandleV2 *) ((char *) node + factor_node_size(state->endpoint_set)) : NULL;
 }
 
 /* Sharing a logical endpoint must not silently hide contradictory persisted
@@ -2685,7 +2773,8 @@ factor_next_view(GgcFixedState *state)
  * Parent IDs map a returned physical edge back to its weighted DAG node.
  * Both mapping arrays (including superseded growth) count against the arena. */
 static GgcFactorNode *
-factor_start_batch(GgcFixedState *state, uint32 stage, GgcFactorNode *first)
+factor_start_batch(GgcFixedState *state, uint32 stage, GgcFactorNode *first,
+				   GgcFactorNode *stop)
 {
 	GgcFactorNode *node = first;
 	GgcOpenRequestV2 request;
@@ -2697,7 +2786,7 @@ factor_start_batch(GgcFixedState *state, uint32 stage, GgcFactorNode *first)
 		state->stages[stage].array_index_eligible)
 		limit = Min(limit, Min(state->endpoint_batch_limit,
 			state->options.batch_budget.max_endpoints));
-	while (node && count < limit)
+	while (node != stop && count < limit)
 	{
 		count++;
 		node = node->next;
@@ -2723,7 +2812,8 @@ factor_start_batch(GgcFixedState *state, uint32 stage, GgcFactorNode *first)
 		const GgcOwnedFixedStage *owned = &state->stages[stage];
 
 		state->factor_parents[i].parent_id = i + 1;
-		state->factor_parents[i].parent_ordinal = node->base_ordinal;
+		state->factor_parents[i].parent_ordinal = state->endpoint_set ? 0 :
+			weighted_node(node)->base_ordinal;
 		state->factor_parents[i].key = Int64GetDatum(node->endpoint);
 		if (handle && GgcEndpointHandleScopeMatches(handle, &owned->provider->identity,
 				owned->index_relid, owned->build_generation, owned->plan.endpoint_domain))
@@ -2734,7 +2824,7 @@ factor_start_batch(GgcFixedState *state, uint32 stage, GgcFactorNode *first)
 		else if (handle && handle->origin != GGC_HANDLE_NONE)
 			state->stage_instrumentation[stage].handle_scope_fallbacks++;
 		state->factor_parent_nodes[i] = node;
-		inputs += node->paths;
+		inputs += state->endpoint_set ? 1 : weighted_node(node)->paths;
 	}
 	state->factor_parent_count = count;
 	state->batch_view_count = state->batch_view_pos = 0;
@@ -2835,7 +2925,7 @@ factor_load_anchors(GgcFixedState *state)
 							errmsg("fixed graph anchor endpoint is null")));
 		node = factor_node(state, root, GgcIntegerKeyValue(value,
 			TupleDescAttr(slot->tts_tupleDescriptor, state->options.anchor_attnum - 1)->atttypid));
-		node->paths++;
+		weighted_node(node)->paths++;
 		root->paths++;
 	}
 	if (!root->paths)
@@ -2852,11 +2942,13 @@ factor_load_anchors(GgcFixedState *state)
 			(uint32) Min(layer->paths, PG_UINT32_MAX));
 		for (GgcFactorNode *node = layer->head; node; node = node->next)
 		{
-			if (node->paths > PG_UINT64_MAX - state->next_ordinal)
+			GgcWeightedNode *weighted = weighted_node(node);
+
+			if (weighted->paths > PG_UINT64_MAX - state->next_ordinal)
 				ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 								errmsg("fixed graph binding ordinal overflow")));
-			node->base_ordinal = state->next_ordinal;
-			state->next_ordinal += node->paths;
+			weighted->base_ordinal = state->next_ordinal;
+			state->next_ordinal += weighted->paths;
 		}
 		if (depth + 1 == state->stage_count)
 			break;
@@ -2864,19 +2956,20 @@ factor_load_anchors(GgcFixedState *state)
 		{
 			GgcFactorRow row;
 
-			cursor = factor_start_batch(state, depth, cursor);
+			cursor = factor_start_batch(state, depth, cursor, NULL);
 			while (factor_read_row(state, &row))
 			{
 				GgcFactorLayer *output = &state->factor_layers[depth + 1];
 				GgcFactorNode *node = row.parent;
-				GgcFactorNode *dst;
+				GgcWeightedNode *dst;
+				uint64 paths = weighted_node(node)->paths;
 				GgcFactorArc *arc;
 				Datum edge;
 				Datum payload = (Datum) 0;
 				bool isnull;
 
 				CHECK_FOR_INTERRUPTS();
-				factor_charge(state, node->paths);
+				factor_charge(state, paths);
 				edge = factor_row_attr(&row,
 					stage->plan.edge_identity_attnum, &isnull);
 				if (isnull)
@@ -2886,8 +2979,8 @@ factor_load_anchors(GgcFixedState *state)
 				if (stage->plan.payload_attnum != InvalidAttrNumber)
 					payload = factor_row_attr(&row,
 						stage->plan.payload_attnum, &isnull);
-				dst = factor_node(state, output, row.opposite);
-				factor_merge_handle(state, dst, row.opposite_handle);
+				dst = weighted_node(factor_node(state, output, row.opposite));
+				factor_merge_handle(state, &dst->node, row.opposite_handle);
 				arc = factor_alloc(state, sizeof(*arc), true);
 				arc->prior = node;
 				arc->offset = dst->paths;
@@ -2910,9 +3003,9 @@ factor_load_anchors(GgcFixedState *state)
 					dst->incoming = arc;
 				dst->last = arc;
 				/* factor_charge bounded the sum before either addition. */
-				dst->paths += node->paths;
-				output->paths += node->paths;
-				state->stage_instrumentation[depth].output_bindings += node->paths;
+				dst->paths += paths;
+				output->paths += paths;
+				state->stage_instrumentation[depth].output_bindings += paths;
 				state->factor_arcs++;
 			}
 		}
@@ -2940,14 +3033,14 @@ factor_prefix_next(GgcFixedState *state, uint64 *ordinal)
 		CHECK_FOR_INTERRUPTS();
 		if (depth == 0)
 		{
-			if (frame->root_pos < frame->node->paths)
+			if (frame->root_pos < weighted_node(frame->node)->paths)
 			{
 				uint64 rank = frame->root_pos++;
 
 				state->output_vertices[0] = frame->node->endpoint;
 				for (int i = 1; i <= last; i++)
 					rank += state->factor_frames[i].chosen->offset;
-				*ordinal = state->factor_final_node->base_ordinal + rank;
+				*ordinal = weighted_node(state->factor_final_node)->base_ordinal + rank;
 				return true;
 			}
 			state->factor_depth++;
@@ -2965,7 +3058,7 @@ factor_prefix_next(GgcFixedState *state, uint64 *ordinal)
 			state->output_payloads[depth - 1] = arc->payload;
 			state->output_payload_nulls[depth - 1] = arc->isnull;
 			fixed_array_update(state, depth - 1);
-			*prior = (GgcFactorFrame) {.node = arc->prior, .next = arc->prior->incoming};
+			*prior = (GgcFactorFrame) {.node = arc->prior, .next = weighted_node(arc->prior)->incoming};
 			state->factor_depth--;
 		}
 		else
@@ -3020,7 +3113,7 @@ factor_next(GgcFixedState *state, GgcFixedResult *result)
 		}
 		if (!state->factor_final_open)
 		{
-			state->factor_cursor = factor_start_batch(state, last, state->factor_cursor);
+			state->factor_cursor = factor_start_batch(state, last, state->factor_cursor, NULL);
 			state->factor_final_open = true;
 		}
 		if (!factor_read_row(state, &row))
@@ -3044,7 +3137,7 @@ factor_next(GgcFixedState *state, GgcFixedResult *result)
 			state->output_payloads[last], state->output_payload_nulls[last]);
 		fixed_array_update(state, last);
 		state->factor_frames[last] = (GgcFactorFrame) {
-			.node = state->factor_final_node, .next = state->factor_final_node->incoming};
+			.node = state->factor_final_node, .next = weighted_node(state->factor_final_node)->incoming};
 		state->factor_depth = last;
 		state->factor_enumerating = true;
 	}
@@ -3204,12 +3297,6 @@ flush_pending_vertices(GgcFixedState *state, uint32 depth,
 			continue;
 		dst = factor_node(state, output, entry->key);
 		factor_merge_handle(state, dst, &entry->handle);
-		if (!dst->paths)
-		{
-			dst->paths = 1;
-			output->paths++;
-			instr->output_bindings++;
-		}
 	}
 }
 
@@ -3225,6 +3312,8 @@ consume_endpoint_key(GgcFixedState *state, uint32 depth, GgcFactorLayer *output,
 	GgcFactorNode *dst = output->nodes ? factor_find_node(state, output, key) : NULL;
 
 	CHECK_FOR_INTERRUPTS();
+	if (dst && !handle)
+		return;
 	if (!dst)
 	{
 		if (pending && state->stages[depth].vertex_owner)
@@ -3253,19 +3342,12 @@ consume_endpoint_key(GgcFixedState *state, uint32 depth, GgcFactorLayer *output,
 		dst = factor_node(state, output, key);
 	}
 	factor_merge_handle(state, dst, handle);
-	if (!dst->paths)
-	{
-		dst->paths = 1;
-		output->paths++;
-		state->stage_instrumentation[depth].output_bindings++;
-	}
 }
 
 typedef struct GgcVisibleConsumer
 {
 	GgcFixedState *state;
 	GgcFactorLayer *output;
-	uint32 depth;
 } GgcVisibleConsumer;
 
 static void
@@ -3273,17 +3355,10 @@ consume_visible_endpoint(void *arg, int64 endpoint)
 {
 	GgcVisibleConsumer *consumer = arg;
 	GgcFixedState *state = consumer->state;
-	GgcFactorNode *node;
 
 	CHECK_FOR_INTERRUPTS();
 	factor_charge(state, 1);
-	node = factor_node(state, consumer->output, endpoint);
-	if (!node->paths)
-	{
-		node->paths = 1;
-		consumer->output->paths++;
-		state->stage_instrumentation[consumer->depth].output_bindings++;
-	}
+	(void) factor_node(state, consumer->output, endpoint);
 }
 
 /* Only the endpoint-set sink is eligible: its callback cannot run arbitrary
@@ -3292,7 +3367,7 @@ static GgcFactorNode *
 visit_visible_batch(GgcFixedState *state, uint32 depth, GgcFactorLayer *output,
 					GgcFactorNode *cursor)
 {
-	GgcVisibleConsumer consumer = {state, output, depth};
+	GgcVisibleConsumer consumer = {state, output};
 	GgcDirection direction = state->stages[depth].plan.direction;
 	int64 endpoints[GGC_VISIBLE_ADJ_BATCH_MAX];
 	uint32 limit = state->visible_ops->visit_batch ?
@@ -3317,10 +3392,259 @@ visit_visible_batch(GgcFixedState *state, uint32 depth, GgcFactorLayer *output,
 	return cursor;
 }
 
+/*
+ * For one repeated, unfiltered transition F under the same snapshot,
+ * F(A union B) = F(A) union F(B).  Only after proving A is contained in
+ * B = F(A) may we compute F(B) as B union F(B minus A).  The containment
+ * then holds inductively.  Equal sizes alone fail on a directed cycle.
+ *
+ * Move new keys to the front of B.  The first old key is an exclusive stop
+ * for the next batch scan, so appends cannot be visited one hop too soon.
+ * Keep every node linked for hash growth. Never build an extra membership
+ * index just to try this optimization on an ordered frontier.
+ */
+static bool
+endpoint_begin_delta(GgcFixedState *state, GgcFactorLayer *input,
+					 GgcFactorLayer *output, GgcFactorNode **stop)
+{
+	GgcFactorNode *added = NULL;
+	GgcFactorNode *tail = NULL;
+	GgcFactorNode **link;
+
+	if (!input->nodes || input->nodes > output->nodes)
+		return false;
+	/* Two ordered sets need only a lockstep comparison for equality.
+	 * A growing set must already have an index to allow list rotation. */
+	if (!input->nbuckets && !output->nbuckets && input->nodes == output->nodes)
+	{
+		GgcFactorNode *m = output->head;
+
+		for (GgcFactorNode *n = input->head; n; n = n->next, m = m->next)
+		{
+			CHECK_FOR_INTERRUPTS();
+			if (m->endpoint != n->endpoint)
+				return false;
+		}
+		*stop = output->head;
+		return true;
+	}
+	if (!output->nbuckets || (!input->nbuckets && input->nodes > 1))
+		return false;
+	for (GgcFactorNode *n = input->head; n; n = n->next)
+	{
+		CHECK_FOR_INTERRUPTS();
+		if (!factor_find_node(state, output, n->endpoint))
+			return false;
+	}
+	if (input->nodes == output->nodes)
+	{
+		*stop = output->head;
+		return true;
+	}
+
+	/* The output is indexed. Its order is immaterial. */
+	link = &output->head;
+	while (*link)
+	{
+		GgcFactorNode *n = *link;
+
+		CHECK_FOR_INTERRUPTS();
+		if (factor_find_node(state, input, n->endpoint))
+		{
+			output->last = n;
+			link = &n->next;
+		}
+		else
+		{
+			*link = n->next;
+			n->next = added;
+			added = n;
+			if (!tail)
+				tail = n;
+		}
+	}
+	Assert(tail && output->head);
+	*stop = output->head;
+	tail->next = *stop;
+	output->head = added;
+	return true;
+}
+
+/* Dense frontiers can revisit a vertex many times. Scan the validated
+ * vertex index once under the query snapshot and consume a bit on first
+ * admission. A tag stores the full upper 52 bits, including the sign;
+ * sparse or unexpectedly large key spaces revert to point probes. */
+#define GGC_MASK_PAGES 512
+#define GGC_MASK_SCAN_LIMIT 262144
+typedef struct GgcVertexPage
+{
+	uint64		tag;
+	uint64		bits[64];
+} GgcVertexPage;
+
+typedef struct GgcVertexMask
+{
+	uint16		slots[2 * GGC_MASK_PAGES];
+	uint32		used;
+	GgcVertexPage pages[GGC_MASK_PAGES];
+} GgcVertexMask;
+
+static inline uint64 *
+vertex_mask_word(GgcVertexMask *mask, uint64 key, bool create)
+{
+	uint64		tag = key >> 12;
+	uint32		slot = factor_bucket(tag) & (lengthof(mask->slots) - 1);
+	uint32		word = (key >> 6) & 63;
+
+	while (mask->slots[slot])
+	{
+		GgcVertexPage *page = &mask->pages[mask->slots[slot] - 1];
+
+		if (page->tag == tag)
+			return &page->bits[word];
+		slot = (slot + 1) & (lengthof(mask->slots) - 1);
+	}
+	if (!create || mask->used == GGC_MASK_PAGES)
+		return NULL;
+	mask->pages[mask->used].tag = tag;
+	mask->slots[slot] = ++mask->used;
+	return &mask->pages[mask->used - 1].bits[word];
+}
+
+static inline void
+admit_masked_key(GgcFixedState *state, GgcFactorLayer *output,
+				 GgcVertexMask *mask, int64 key)
+{
+	uint64	   *word = vertex_mask_word(mask, (uint64) key, false);
+	uint64		bit = UINT64CONST(1) << ((uint64) key & 63);
+
+	if (word && (*word & bit))
+	{
+		*word &= ~bit;
+		(void) factor_node(state, output, key);
+	}
+}
+
+static GgcVertexMask *
+build_vertex_mask(GgcFixedState *state, uint32 depth, uint32 parents, bool *failed)
+{
+	GgcOwnedFixedStage *owned = state->stages[depth].vertex_owner;
+	GgcFixedStageInstrumentation *instr = &state->stage_instrumentation[depth];
+	GgcVertexMask *mask;
+	MemoryContext old;
+	ItemPointer tid;
+	uint32		scanned = 0;
+	double		vertices;
+
+	/* Charge bounded scratch to the endpoint arena. Avoid widening SSI
+	 * read sets or using a full scan for a small or selective frontier. */
+	if (parents < 1024 || !owned || !owned->vertex_index_only ||
+		IsolationIsSerializable() || !state->vertex_probe_batch ||
+		!state->endpoint_pipeline || !state->edge_probe_batch ||
+		state->factor_capacity < 8 * 1024 * 1024 ||
+		state->factor_peak > state->factor_capacity / 2)
+		return NULL;
+	vertices = owned->vertex_relation->rd_rel->reltuples;
+	if (vertices <= 0 || vertices > parents * 64.0 ||
+		vertices > GGC_MASK_SCAN_LIMIT || vertices > state->factor_capacity / 128)
+		return NULL;
+
+	mask = factor_alloc(state, sizeof(*mask), true);
+	old = MemoryContextSwitchTo(state->context);
+	rescan_vertex(state, depth, NULL, 0, true);
+	while ((tid = index_getnext_tid(owned->vertex_scan, ForwardScanDirection)))
+	{
+		BlockNumber blk = ItemPointerGetBlockNumber(tid);
+		bool		isnull;
+		Datum		value;
+		uint64		key;
+		uint64	   *word;
+
+		CHECK_FOR_INTERRUPTS();
+		if (++scanned > GGC_MASK_SCAN_LIMIT || scanned > state->factor_capacity / 128)
+		{
+			*failed = true;
+			break;
+		}
+		if (owned->vertex_scan->xs_recheck || !owned->vertex_scan->xs_itup)
+			elog(ERROR, "invalid graph vertex bitmap index result");
+		value = index_getattr(owned->vertex_scan->xs_itup, 1,
+							  owned->vertex_scan->xs_itupdesc, &isnull);
+		/* A unique index can predate SET NOT NULL. Dead NULL entries
+		 * cannot match any endpoint and have no integer Datum to decode. */
+		if (isnull)
+			continue;
+		key = (uint64) GgcIntegerKeyValue(value, owned->vertex_index->rd_opcintype[0]);
+		if (VM_ALL_VISIBLE(owned->vertex_relation, blk, &owned->vertex_vm_buffer))
+		{
+			PredicateLockPage(owned->vertex_relation, blk, state->startup_snapshot);
+			instr->vertex_index_only++;
+		}
+		else
+		{
+			bool visible = index_fetch_heap(owned->vertex_scan, owned->vertex_slot);
+
+			instr->vertex_heap_fetches++;
+			ExecClearTuple(owned->vertex_slot);
+			if (!visible)
+				continue;
+		}
+		word = vertex_mask_word(mask, key, true);
+		if (!word)
+		{
+			*failed = true;
+			break;
+		}
+		*word |= UINT64CONST(1) << (key & 63);
+	}
+	release_vertex_scan(owned);
+	MemoryContextSwitchTo(old);
+	if (*failed)
+	{
+		pfree(mask);
+		return NULL;
+	}
+	state->vertex_mask_scans++;
+	return mask;
+}
+
+/* Reorder just the active prefix of an unordered, hash-indexed set.
+ * Group adjacent probes across batches without moving the stop marker,
+ * the hash chains or the suffix of already expanded parents. */
+static void
+order_masked_parents(GgcFixedState *state, GgcFactorLayer *input,
+					 GgcFactorNode *stop)
+{
+	GgcFactorNode **nodes;
+	uint32		count = 0;
+
+	if (!input->nbuckets || input->nodes > GGC_MASK_SCAN_LIMIT ||
+		state->factor_peak > state->factor_capacity / 2)
+		return;
+	for (GgcFactorNode *n = input->head; n != stop; n = n->next)
+		count++;
+	if (count < 1024)
+		return;
+	nodes = factor_alloc(state, count * sizeof(*nodes), false);
+	count = 0;
+	for (GgcFactorNode *n = input->head; n != stop; n = n->next)
+		nodes[count++] = n;
+	CHECK_FOR_INTERRUPTS();
+	qsort(nodes, count, sizeof(*nodes), endpoint_parent_cmp);
+	CHECK_FOR_INTERRUPTS();
+	input->head = nodes[0];
+	for (uint32 i = 1; i < count; i++)
+		nodes[i - 1]->next = nodes[i];
+	nodes[count - 1]->next = stop;
+	if (!stop)
+		input->last = nodes[count - 1];
+	pfree(nodes);
+}
+
 /* One independent anchor at a time. Reuse the qualified Provider/TableAM
  * readers and stable-handle validation, but never create incoming arcs or
- * multiply prefix counts. Deduplication is local to a depth: revisiting an
- * endpoint in a later layer is required by exact-k WALK semantics.
+ * multiply prefix counts. A later layer may revisit an endpoint. Only the
+ * containment proof in endpoint_begin_delta permits cross-depth reuse.
  * Only the input and output frontier survive a depth transition.  Bag/DAG
  * execution does not use this reclamation: its incoming arcs require history. */
 static bool
@@ -3331,8 +3655,12 @@ endpoint_set_next(GgcFixedState *state, int64 *anchor, int64 *endpoint)
 		TupleTableSlot *slot;
 		bool isnull;
 		Datum value;
-		GgcFactorNode *root;
 		GgcPendingVertex *pending = NULL;
+		GgcFactorLayer *accum = NULL;
+		GgcVertexMask *mask = NULL;
+		bool		mask_failed = false;
+		GgcFactorNode *stop = NULL;
+		bool		repeated;
 		int64 *chunk = NULL;
 		uint32 chunk_capacity = Min(GGC_FIXED_VIEW_BATCH_SIZE,
 			state->options.batch_budget.max_candidates);
@@ -3383,20 +3711,34 @@ endpoint_set_next(GgcFixedState *state, int64 *anchor, int64 *endpoint)
 				state->pending_order = factor_alloc(state,
 					state->vertex_batch_limit * sizeof(*state->pending_order), false);
 		}
-		root = factor_node(state, &state->factor_layers[0], state->endpoint_anchor);
-		root->paths = state->factor_layers[0].paths = 1;
+		(void) factor_node(state, &state->factor_layers[0], state->endpoint_anchor);
+		/* Startup reuse verifies identical edge, direction, keys, vertex
+		 * check, index generation and snapshot. Endpoint-set admission
+		 * already excludes filters, binding constraints and ordered bags. */
+		repeated = state->stage_count >= 3 && !state->visible_ops &&
+			!state->factor_handles && IsMVCCSnapshot(state->startup_snapshot) &&
+			state->startup_metadata_reuses == state->stage_count - 1 &&
+			btree_value_provider(state->stages[0].provider);
 		state->instrumentation.anchor_batches++;
 		state->instrumentation.anchor_bindings++;
 		for (uint32 depth = 0; depth < state->stage_count; depth++)
 		{
-			GgcFactorLayer *input = &state->factor_layers[depth % 2];
-			GgcFactorLayer *output = &state->factor_layers[(depth + 1) % 2];
+			GgcFactorLayer *input = accum ? accum : &state->factor_layers[depth % 2];
+			GgcFactorLayer *output = accum ? accum : &state->factor_layers[(depth + 1) % 2];
+			GgcFactorNode *oldlast = accum ? accum->last : NULL;
+			uint32 initial_nodes = output->nodes;
 			uint32 pending_count = 0;
 
+			/* Only a proven growing frontier keeps its consumed bits.
+			 * Otherwise each depth starts with a fresh membership set. */
+			if (!accum && repeated && !mask_failed)
+				mask = build_vertex_mask(state, depth, input->nodes, &mask_failed);
+			if (mask)
+				order_masked_parents(state, input, stop);
 			state->instrumentation.peak_frontier_bindings = Max(
 				state->instrumentation.peak_frontier_bindings,
-				(uint32) Min(input->paths, PG_UINT32_MAX));
-			for (GgcFactorNode *cursor = input->head; cursor;)
+				input->nodes);
+			for (GgcFactorNode *cursor = input->head; cursor != stop;)
 			{
 				GgcFactorRow row;
 
@@ -3405,7 +3747,7 @@ endpoint_set_next(GgcFixedState *state, int64 *anchor, int64 *endpoint)
 					cursor = visit_visible_batch(state, depth, output, cursor);
 					continue;
 				}
-				cursor = factor_start_batch(state, depth, cursor);
+				cursor = factor_start_batch(state, depth, cursor, stop);
 				if (state->endpoint_pipeline && state->direct && state->direct->multi_key &&
 					btree_value_provider(state->direct->provider))
 				{
@@ -3415,8 +3757,13 @@ endpoint_set_next(GgcFixedState *state, int64 *anchor, int64 *endpoint)
 						chunk = factor_alloc(state, chunk_capacity * sizeof(int64), false);
 					while ((count = read_direct_rows(state, &row, chunk, chunk_capacity)))
 						for (uint32 i = 0; i < count; i++)
-							consume_endpoint_key(state, depth, output, pending, &pending_count,
-								chunk[i], NULL);
+						{
+							if (mask)
+								admit_masked_key(state, output, mask, chunk[i]);
+							else
+								consume_endpoint_key(state, depth, output, pending,
+													 &pending_count, chunk[i], NULL);
+						}
 					continue;
 				}
 				while (factor_read_row(state, &row))
@@ -3434,11 +3781,17 @@ endpoint_set_next(GgcFixedState *state, int64 *anchor, int64 *endpoint)
 					 * A node already in this depth's output was checked under
 					 * the same snapshot. Never cache across anchors/rescans or
 					 * put an invisible vertex in the traversable frontier. */
-					consume_endpoint_key(state, depth, output, pending, &pending_count,
-						row.opposite, row.opposite_handle);
+					if (mask)
+						admit_masked_key(state, output, mask, row.opposite);
+					else
+						consume_endpoint_key(state, depth, output, pending, &pending_count,
+											 row.opposite, row.opposite_handle);
 				}
 			}
 			flush_pending_vertices(state, depth, output, pending, pending_count);
+			/* Count unique additions, including successful visibility batches. */
+			state->stage_instrumentation[depth].output_bindings +=
+				output->nodes - initial_nodes;
 			/* All candidates for this depth have been drained.  Readers own
 			 * their key/handle copies, not the layer nodes.  Clear the private
 			 * restoration pointers before deleting the old input context, while
@@ -3456,11 +3809,43 @@ endpoint_set_next(GgcFixedState *state, int64 *anchor, int64 *endpoint)
 					state->factor_parent_capacity * sizeof(GgcFactorNode *));
 			state->factor_parent_count = 0;
 			state->batch_view_count = state->batch_view_pos = 0;
-			if (input->context)
-				MemoryContextDelete(input->context);
-			memset(input, 0, sizeof(*input));
+			if (accum)
+			{
+				state->delta_expansions++;
+				/* Rotate this round's appended suffix to the front. */
+				stop = accum->head;
+				if (oldlast->next)
+				{
+					accum->head = oldlast->next;
+					oldlast->next = NULL;
+					accum->last->next = stop;
+					accum->last = oldlast;
+				}
+			}
+			else
+			{
+				if (repeated && depth > 0 && depth + 1 < state->stage_count &&
+					endpoint_begin_delta(state, input, output, &stop))
+					accum = output;
+				else if (mask)
+				{
+					pfree(mask);
+					mask = NULL;
+				}
+				if (input->context)
+					MemoryContextDelete(input->context);
+				memset(input, 0, sizeof(*input));
+			}
+			if (accum && stop == accum->head)
+			{
+				state->fixed_point_skips += state->stage_count - depth - 1;
+				break;
+			}
 		}
-		state->factor_cursor = state->factor_layers[state->stage_count % 2].head;
+		if (mask)
+			pfree(mask);
+		state->factor_cursor = accum ? accum->head :
+			state->factor_layers[state->stage_count % 2].head;
 		/* No pin/lease or borrowed heap slot is exposed to the scalar sink. */
 		finish_active_batch(state);
 		finish_direct_reader(state);
@@ -4018,6 +4403,35 @@ GgcFixedBindingPeakBytes(const GgcFixedState *state)
 	return state ? state->binding_memory_peak : 0;
 }
 
+/* Estimate two live B-tree endpoint sets before taking a planning shortcut.
+ * Allow two bucket pointers per key for the power-of-two hash tables.
+ * No handles or path weights are needed by this provider. */
+bool
+GgcFixedEndpointEstimateFits(double keys)
+{
+	return keys * (sizeof(GgcFactorNode) + 2 * sizeof(GgcFactorNode *)) +
+		2 * sizeof(GgcFactorLayer) <= (double) work_mem * 1024;
+}
+
+uint64
+GgcFixedGetVertexMaskScans(const GgcFixedState *state)
+{
+	return state->vertex_mask_scans;
+}
+
+uint64
+GgcFixedGetBatchedEdges(const GgcFixedState *state)
+{
+	return state->batched_edges;
+}
+
+void
+GgcFixedGetEndpointReuse(const GgcFixedState *state, uint64 *deltas, uint64 *skips)
+{
+	*deltas = state->delta_expansions;
+	*skips = state->fixed_point_skips;
+}
+
 uint64
 GgcFixedGetStartupMetadataReuses(const GgcFixedState *state)
 {
@@ -4056,7 +4470,7 @@ enable_factorized(GgcFixedState *state, Size arena_bytes, bool endpoint_set)
 		mul_size(state->stage_count, sizeof(GgcFactorLayer) + sizeof(GgcFactorFrame));
 	if (state->options.batch_budget.preserve_order ||
 		(!endpoint_set && !AllocSizeIsValid(arena_bytes)) ||
-		arena_bytes < metadata + MAXALIGN(sizeof(GgcFactorNode)))
+		arena_bytes < metadata + factor_node_size(endpoint_set))
 		return false;
 	for (uint32 i = 0; i < state->stage_count; i++)
 	{
@@ -4071,7 +4485,7 @@ enable_factorized(GgcFixedState *state, Size arena_bytes, bool endpoint_set)
 		if (stage->provider->capabilities & GGC_CAP_HANDLE_OUTPUT)
 			handles = true;
 	}
-	if (handles && arena_bytes < metadata + MAXALIGN(sizeof(GgcFactorNode)) +
+	if (handles && arena_bytes < metadata + factor_node_size(endpoint_set) +
 		MAXALIGN(sizeof(GgcEndpointHandleV2)))
 		return false;
 	state->factor_handles = handles;

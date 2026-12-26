@@ -212,6 +212,10 @@ extern bool GgcFixedNext(GgcFixedState *state, GgcFixedResult *result);
 extern void GgcFixedRescan(GgcFixedState *state);
 extern void GgcFixedGetInstrumentation(const GgcFixedState *state,
 										 GgcFixedInstrumentation *instrumentation);
+extern bool GgcFixedEndpointEstimateFits(double keys);
+extern uint64 GgcFixedGetVertexMaskScans(const GgcFixedState *state);
+extern uint64 GgcFixedGetBatchedEdges(const GgcFixedState *state);
+extern void GgcFixedGetEndpointReuse(const GgcFixedState *state, uint64 *deltas, uint64 *skips);
 extern uint64 GgcFixedGetStartupMetadataReuses(const GgcFixedState *state);
 /* Number of endpoint batches opting into leases, not individual acquisitions. */
 extern uint64 GgcFixedGetIndexLeaseBatches(const GgcFixedState *state, uint32 stage);

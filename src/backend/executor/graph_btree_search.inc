@@ -194,7 +194,7 @@ pgq_search_orders(PlannerInfo *root, RelOptInfo *joinrel,
 		program = pgq_ordered_program(original, hops, count, starts[i], left_first[i]);
 		if (route_configure(program, &cbo_config))
 			test_pgq_add_path(root, joinrel, outerrel, innerrel, jointype, extra,
-				program, starts[i]);
+				program, starts[i], false);
 		/* Assertion builds run the original full pipeline for rejected
 		 * shapes and verify that it cannot retain a graph path either. */
 #ifdef USE_ASSERT_CHECKING

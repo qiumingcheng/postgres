@@ -1946,6 +1946,69 @@ _bt_returnitem(IndexScanDesc scan, BTScanOpaque so)
 }
 
 /*
+ * Return additional matches from the current pinned leaf for a graph
+ * index-only scan.  The caller has just obtained the first TID with
+ * index_getnext_tid(), checked VM_ALL_VISIBLE for heapblk and acquired
+ * its predicate lock.  _bt_readpage copied all these TIDs before that VM
+ * check.  Never step to another page or start another primitive scan here.
+ *
+ * Capacity is bounded by the caller's remaining lease and output space.
+ * The tuple pointers are borrowed only until the next scan operation.
+ */
+int
+btgraphnextblock(IndexScanDesc scan, BlockNumber heapblk,
+				 IndexTuple *items, int capacity)
+{
+	BTScanOpaque so;
+	BTScanPos	pos;
+	int			count = 0;
+
+	if (capacity <= 0 || !items || !BlockNumberIsValid(heapblk) ||
+		!scan || !scan->opaque || !scan->heapRelation || !scan->indexRelation ||
+		scan->indexRelation->rd_rel->relam != BTREE_AM_OID ||
+		scan->indexRelation->rd_indam->amgettuple != btgettuple ||
+		!scan->xs_snapshot || !IsMVCCSnapshot(scan->xs_snapshot) ||
+		!scan->xs_want_itup || !scan->xs_itup || !scan->xs_itupdesc ||
+		scan->parallel_scan || scan->kill_prior_tuple || scan->xs_heap_continue ||
+		scan->xs_recheck || !ItemPointerIsValid(&scan->xs_heaptid) ||
+		ItemPointerGetBlockNumber(&scan->xs_heaptid) != heapblk)
+		return 0;
+
+	so = (BTScanOpaque) scan->opaque;
+	pos = &so->currPos;
+	if (so->dropPin || !so->currTuples || !BTScanPosIsValid(*pos) ||
+		!BTScanPosIsPinned(*pos) || !ScanDirectionIsForward(pos->dir) ||
+		pos->itemIndex < pos->firstItem || pos->itemIndex >= pos->lastItem ||
+		scan->xs_itup != (IndexTuple) (so->currTuples + pos->items[pos->itemIndex].tupleOffset) ||
+		!ItemPointerEquals(&scan->xs_heaptid, &pos->items[pos->itemIndex].heapTid))
+		return 0;
+
+	/* The preceding index_getnext_tid() normally prepared relation stats.
+	 * Leave any lazy initialization to that path, outside this bounded read. */
+	if (scan->indexRelation->pgstat_enabled && !scan->indexRelation->pgstat_info)
+		return 0;
+
+	while (count < capacity && pos->itemIndex + count < pos->lastItem)
+	{
+		BTScanPosItem *next = &pos->items[pos->itemIndex + count + 1];
+
+		if (!ItemPointerIsValid(&next->heapTid) ||
+			ItemPointerGetBlockNumber(&next->heapTid) != heapblk)
+			break;
+		items[count++] = (IndexTuple) (so->currTuples + next->tupleOffset);
+	}
+	if (count)
+	{
+		/* As in _bt_next(), leave the cursor on the last returned tuple.
+		 * No kill, recheck or HOT continuation was pending on entry. */
+		pos->itemIndex += count;
+		_bt_returnitem(scan, so);
+		pgstat_count_index_tuples(scan->indexRelation, count);
+	}
+	return count;
+}
+
+/*
  *	_bt_steppage() -- Step to next page containing valid data for scan
  *
  * Wrapper on _bt_readnextpage that performs final steps for the current page.
